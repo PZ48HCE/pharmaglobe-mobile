@@ -55,13 +55,20 @@ ENV/
 env/
 active_env/
 
-# Xcode / iOS build outputs
+# Xcode / iOS build outputs & user state
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
+**/xcuserdata/
+*.xcuserstate
+*.backup
 DerivedData/
 pharmaglobe-ios/YourApp/pharmaglobe-ios/
 pharmaglobe-ios/build/
 pharmaglobe-ios/dist/
+
+# Local app runtime state & image cache
+.pharmaglobe_state.json
+image_cache/
 
 # OS files
 .DS_Store

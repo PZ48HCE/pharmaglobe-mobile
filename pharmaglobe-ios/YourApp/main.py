@@ -1,7 +1,9 @@
 import os
+import json
 import requests
 import threading
 import webbrowser
+from datetime import datetime, date
 from PIL import Image as PILImage
 
 # Import Kivy core libraries
@@ -54,172 +56,264 @@ except Exception as e:
 
 from kivy.effects.dampedscroll import DampedScrollEffect
 class SmoothScrollEffect(DampedScrollEffect):
-    """Custom scroll effect using damped scroll effect for snappy, responsive scrolling."""
+    """Custom damped scroll effect with velocity and overscroll clamping for silky native mobile feel."""
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.friction = 0.05
+        self.friction = 0.06
         self.min_velocity = 0.5
+        self.edge_damping = 0.25
+        self.spring_constant = 2.5
         self.max_history = 5
 
+    def stop(self, val, t=None):
+        super().stop(val, t)
+        max_vel = dp(2800)
+        if self.velocity > max_vel:
+            self.velocity = max_vel
+        elif self.velocity < -max_vel:
+            self.velocity = -max_vel
+
+    def on_value(self, *args):
+        scroll_min = self.min
+        scroll_max = self.max
+        if scroll_min > scroll_max:
+            scroll_min, scroll_max = scroll_max, scroll_min
+        max_os = dp(70)
+        if self.value < scroll_min - max_os:
+            self.value = scroll_min - max_os
+            self.velocity = 0
+        elif self.value > scroll_max + max_os:
+            self.value = scroll_max + max_os
+            self.velocity = 0
+        super().on_value(*args)
+
+Factory.register('SmoothScrollEffect', cls=SmoothScrollEffect)
+
 from kivy.uix.scrollview import ScrollView
-from kivy.metrics import dp
-import weakref
+from kivy.uix.behaviors import FocusBehavior
 
 class ResponsiveScrollView(ScrollView):
     """
-    A custom ScrollView that intercepts drags instantly for a super snappy feel.
-    Ripples/clicks on child cards/buttons are immediate, and dragging starting from
-    anywhere (including text labels) will scroll without any blocking or lag.
+    Custom ScrollView that provides native mobile touch handling:
+    - Instant taps/ripples on child cards & buttons (zero scroll_timeout wait).
+    - Immediate drag interception starting from anywhere (text, cards, buttons, empty space).
+    - Strict single-dispatch grab handling (no double-update velocity corruption).
+    - Axis-aware yielding for nested horizontal-in-vertical scroll views.
+    - Clean KivyMD ripple cancellation (fade_out) and state reset when dragging begins.
     """
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.scroll_timeout = 250
-        self.scroll_distance = dp(10)
-        
+        self.scroll_distance = dp(8)
+
+    def _is_x_scrollable(self):
+        vp = self._viewport
+        return bool(self.do_scroll_x and vp and vp.width > self.width + dp(2))
+
+    def _is_y_scrollable(self):
+        vp = self._viewport
+        return bool(self.do_scroll_y and vp and vp.height > self.height + dp(2))
+
+    def _cancel_child_grabs(self, touch, child_grabs):
+        """Ungrab children and cleanly cancel pressed states and KivyMD ripples."""
+        for ref in child_grabs:
+            w = ref() if callable(ref) else ref
+            if w is None or w is self:
+                continue
+            try:
+                touch.ungrab(w)
+            except Exception:
+                pass
+
+            if isinstance(w, ResponsiveScrollView):
+                c_uid = w._get_uid()
+                if c_uid in touch.ud:
+                    touch.ud[c_uid]['mode'] = 'yielded'
+                if w._touch is touch:
+                    w._touch = None
+                if w.effect_x:
+                    w.effect_x.cancel()
+                if w.effect_y:
+                    w.effect_y.cancel()
+
+            curr = w
+            while curr is not None and curr is not self:
+                if hasattr(curr, 'state') and curr.state == 'down':
+                    curr.state = 'normal'
+                if hasattr(curr, 'fade_out') and getattr(curr, '_doing_ripple', False):
+                    try:
+                        curr.fade_out()
+                    except Exception:
+                        pass
+                curr = getattr(curr, 'parent', None)
+
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
             return False
-            
-        # Let Kivy's default mouse wheel scroll behavior handle scroll wheel events
+        if self.disabled:
+            return True
+
+        # Let standard ScrollView handle mouse wheel scrolling cleanly
         if 'button' in touch.profile and touch.button.startswith('scroll'):
             return super().on_touch_down(touch)
-            
-        if not self.children:
-            return super().on_touch_down(touch)
-            
-        # We track this touch
+
+        if not self._viewport:
+            return False
+
+        uid = self._get_uid()
+        fling_thresh = dp(120)
+        flinging_x = bool(self.do_scroll_x and self.effect_x and abs(self.effect_x.velocity) > fling_thresh)
+        flinging_y = bool(self.do_scroll_y and self.effect_y and abs(self.effect_y.velocity) > fling_thresh)
+
+        if flinging_x or flinging_y:
+            # Tapping a fast-flinging list stops the fling without accidentally clicking a card
+            self._update_effect_bounds()
+            if self.do_scroll_x and self.effect_x:
+                self.effect_x.velocity = 0
+                self._effect_x_start_width = self.width
+                self.effect_x.start(touch.x)
+            if self.do_scroll_y and self.effect_y:
+                self.effect_y.velocity = 0
+                self._effect_y_start_height = self.height
+                self.effect_y.start(touch.y)
+            self._touch = touch
+            touch.grab(self)
+            touch.ud[uid] = {
+                'mode': 'scroll',
+                'start_x': touch.x,
+                'start_y': touch.y,
+                'child_grabs': []
+            }
+            return True
+
+        before_grabs = set(touch.grab_list)
         self._touch = touch
         touch.grab(self)
-        
-        # Save start coordinates and scrolling state
-        touch.ud[f'sv_start_pos_{id(self)}'] = touch.pos
-        touch.ud[f'sv_is_scrolling_{id(self)}'] = False
-        
-        # Propagate touch down to children immediately for instant press states/ripples
+        touch.ud[uid] = {
+            'mode': 'unknown',
+            'start_x': touch.x,
+            'start_y': touch.y,
+            'child_grabs': []
+        }
+
+        # Dispatch immediately to children for zero-latency tap feedback
         touch.push()
         touch.apply_transform_2d(self.to_local)
-        child_handled = False
-        for child in reversed(self.children):
-            if child.dispatch('on_touch_down', touch):
-                child_handled = True
-                break
+        super(ScrollView, self).on_touch_down(touch)
         touch.pop()
-        
-        # Find which child widget grabbed the touch (if any)
-        grabbed_child = None
-        if len(touch.grab_list) > 1:
-            for item in reversed(touch.grab_list):
-                try:
-                    w = item() if callable(item) else item
-                    if w and w is not self:
-                        grabbed_child = w
-                        break
-                except Exception:
-                    pass
-        touch.ud[f'sv_grabbed_child_{id(self)}'] = grabbed_child
-        
-        # Initialize scroll effects
-        self._update_effect_bounds()
-        if self.do_scroll_x and self.effect_x:
-            self._effect_x_start_width = self.width
-            self.effect_x.start(touch.x)
-        if self.do_scroll_y and self.effect_y:
-            self._effect_y_start_height = self.height
-            self.effect_y.start(touch.y)
-            
+
+        # Record every child widget (including nested scroll views & cards) that grabbed this touch
+        child_grabs = []
+        for ref in touch.grab_list:
+            if ref not in before_grabs:
+                w = ref() if callable(ref) else ref
+                if w is not None and w is not self:
+                    child_grabs.append(ref)
+        touch.ud[uid]['child_grabs'] = child_grabs
         return True
 
     def on_touch_move(self, touch):
-        if touch.grab_current is self or (f'sv_start_pos_{id(self)}' in touch.ud):
-            start_pos = touch.ud.get(f'sv_start_pos_{id(self)}')
-            if not start_pos:
-                return super().on_touch_move(touch)
-                
-            is_scrolling = touch.ud.get(f'sv_is_scrolling_{id(self)}', False)
-            
-            if not is_scrolling:
-                dx = abs(touch.x - start_pos[0])
-                dy = abs(touch.y - start_pos[1])
-                
-                # Check if drag distance exceeds threshold
-                if (self.do_scroll_x and dx > self.scroll_distance) or (self.do_scroll_y and dy > self.scroll_distance):
-                    is_scrolling = True
-                    touch.ud[f'sv_is_scrolling_{id(self)}'] = True
-                    
-                    # Intercept the touch! Ungrab the child widget
-                    grabbed_child = touch.ud.get(f'sv_grabbed_child_{id(self)}')
-                    if grabbed_child:
-                        try:
-                            touch.ungrab(grabbed_child)
-                        except Exception:
-                            pass
-                            
-                        # Cancel pressed/ripple states of the child and its parent hierarchies
-                        curr = grabbed_child
-                        while curr and curr is not self:
-                            if hasattr(curr, 'state'):
-                                curr.state = 'normal'
-                            if hasattr(curr, 'cancel_ripple'):
-                                curr.cancel_ripple()
-                            curr = curr.parent
-                            
-                    # Force grab to ourselves
-                    touch.grab_current = self
-            
-            if is_scrolling:
-                # Update scroll effects directly
+        uid = self._get_uid()
+        ud = touch.ud.get(uid)
+
+        # Pass 1: Tree traversal (touch.grab_current is None) or another widget's grab pass
+        if touch.grab_current is not self:
+            if ud and ud['mode'] == 'scroll':
+                return True
+            if self.collide_point(*touch.pos):
+                touch.push()
+                touch.apply_transform_2d(self.to_local)
+                res = super(ScrollView, self).on_touch_move(touch)
+                touch.pop()
+                return res
+            return False
+
+        # Pass 2: Guaranteed grab pass (touch.grab_current is self) - executes EXACTLY once per frame
+        if not ud or ud['mode'] == 'yielded':
+            return False
+
+        mode = ud['mode']
+        if mode == 'unknown':
+            dx = abs(touch.x - ud['start_x'])
+            dy = abs(touch.y - ud['start_y'])
+            thresh = self.scroll_distance
+
+            can_x = self._is_x_scrollable()
+            can_y = self._is_y_scrollable()
+
+            if can_y and dy > thresh and (not can_x or dy >= dx):
+                mode = 'scroll'
+            elif can_x and dx > thresh and (not can_y or dx >= dy):
+                mode = 'scroll'
+            elif (not can_y and dy > thresh and dy > dx) or (not can_x and dx > thresh and dx > dy):
+                # Dragging strictly along an axis this ScrollView doesn't handle -> yield cleanly
+                ud['mode'] = 'yielded'
+                touch.ungrab(self)
+                if self._touch is touch:
+                    self._touch = None
+                return False
+
+            if mode == 'scroll':
+                ud['mode'] = 'scroll'
+                self._cancel_child_grabs(touch, ud['child_grabs'])
+                self._update_effect_bounds()
                 if self.do_scroll_x and self.effect_x:
-                    self.effect_x.update(touch.x)
+                    self._effect_x_start_width = self.width
+                    self.effect_x.start(touch.x)
                 if self.do_scroll_y and self.effect_y:
-                    self.effect_y.update(touch.y)
+                    self._effect_y_start_height = self.height
+                    self.effect_y.start(touch.y)
                 return True
-            else:
-                # Send touch move to children normally
-                if self.children:
-                    touch.push()
-                    touch.apply_transform_2d(self.to_local)
-                    for child in reversed(self.children):
-                        child.dispatch('on_touch_move', touch)
-                    touch.pop()
-                return True
-                
-        return super().on_touch_move(touch)
+            return False
+
+        if mode == 'scroll':
+            if self.do_scroll_x and self.effect_x:
+                self.effect_x.update(touch.x)
+            if self.do_scroll_y and self.effect_y:
+                self.effect_y.update(touch.y)
+            return True
+
+        return False
 
     def on_touch_up(self, touch):
-        if touch.grab_current is self or (f'sv_start_pos_{id(self)}' in touch.ud):
-            is_scrolling = touch.ud.get(f'sv_is_scrolling_{id(self)}', False)
-            
-            # Stop scroll effects
+        uid = self._get_uid()
+        ud = touch.ud.get(uid)
+
+        # Pass 1: Tree traversal (touch.grab_current is None)
+        if touch.grab_current is not self:
+            if ud and ud['mode'] == 'scroll':
+                return True
+            if self.collide_point(*touch.pos):
+                touch.push()
+                touch.apply_transform_2d(self.to_local)
+                res = super(ScrollView, self).on_touch_up(touch)
+                touch.pop()
+                return res
+            return False
+
+        # Pass 2: Grabbed release (touch.grab_current is self)
+        touch.ungrab(self)
+        if self._touch is touch:
+            self._touch = None
+
+        if not ud:
+            return False
+
+        if ud['mode'] == 'scroll':
             if self.do_scroll_x and self.effect_x:
                 self.effect_x.stop(touch.x)
             if self.do_scroll_y and self.effect_y:
                 self.effect_y.stop(touch.y)
-                
-            # Release our own grab
-            touch.ungrab(self)
-            self._touch = None
-            
-            if not is_scrolling:
-                # Tap! Propagate touch up to children
-                if self.children:
-                    touch.push()
-                    touch.apply_transform_2d(self.to_local)
-                    grabbed_child = touch.ud.get(f'sv_grabbed_child_{id(self)}')
-                    if grabbed_child:
-                        try:
-                            grabbed_child.dispatch('on_touch_up', touch)
-                        except Exception:
-                            pass
-                    else:
-                        for child in reversed(self.children):
-                            child.dispatch('on_touch_up', touch)
-                    touch.pop()
-                
+            FocusBehavior.ignored_touch.append(touch)
+            ev = self._update_effect_bounds_ev
+            if ev is None:
+                ev = self._update_effect_bounds_ev = Clock.create_trigger(
+                    self._update_effect_bounds)
+            ev()
             return True
-            
-        return super().on_touch_up(touch)
 
-from kivy.factory import Factory
+        # Tap completed without scrolling: grabbed child receives its own on_touch_up cleanly
+        return False
+
 Factory.register('ResponsiveScrollView', cls=ResponsiveScrollView)
 
 
@@ -388,18 +482,17 @@ Factory.register('FlagWidget', cls=FlagWidget)
 # ==================== KV INTERFACE DESIGN ====================
 # Complete layout declaration in Kivy string language
 KV = """
-#:import SmoothScrollEffect __main__.SmoothScrollEffect
-#:import FlagWidget __main__.FlagWidget
+#:import Factory kivy.factory.Factory
 <ResponsiveScrollView>:
-    effect_cls: SmoothScrollEffect
+    effect_cls: Factory.SmoothScrollEffect
     scroll_wheel_distance: dp(40)
     scroll_type: ['content']
-    scroll_distance: dp(5)
-    scroll_timeout: 1000
+    scroll_distance: dp(8)
+    always_overscroll: False
 
 <SafeIconButton@MDCard>:
     icon: ""
-    icon_color: 0.1, 0.1, 0.12, 1
+    icon_color: 0.95, 0.95, 0.98, 1
     icon_size: "24sp"
     size_hint: None, None
     size: dp(40), dp(40)
@@ -465,21 +558,23 @@ ScreenManager:
 
                         MDCard:
                             size_hint: (None, None)
-                            size: (80, 80)
-                            radius: [24, 24, 24, 24]
+                            size: (dp(80), dp(80))
+                            radius: [dp(24)] * 4
                             md_bg_color: 1.0, 0.42, 0.36, 0.1
                             line_color: 1.0, 0.42, 0.36, 0.2
                             line_width: 1
                             pos_hint: {"center_x": 0.5}
                             elevation: 0
 
-                            MDIcon:
-                                icon: "sheep"
-                                theme_text_color: "Custom"
-                                text_color: 1.0, 0.42, 0.36, 1
-                                pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                halign: "center"
-                                font_size: "38sp"
+                            AnchorLayout:
+                                anchor_x: "center"
+                                anchor_y: "center"
+                                MDIcon:
+                                    icon: "clover"
+                                    theme_text_color: "Custom"
+                                    text_color: 0.85, 0.65, 0.13, 1
+                                    halign: "center"
+                                    font_size: "40sp"
 
                         MDLabel:
                             text: "PharmaGlobe"
@@ -525,15 +620,17 @@ ScreenManager:
 
                         MDBoxLayout:
                             size_hint_y: None
-                            height: dp(56)
+                            height: dp(62)
                             spacing: dp(10)
 
                             MDTextField:
                                 id: phone_code
                                 text: "+81"
-                                size_hint_x: 0.25
+                                hint_text: "Code"
+                                size_hint_x: 0.28
                                 mode: "rectangle"
                                 halign: "center"
+                                pos_hint: {"center_y": 0.5}
                                 line_color_focus: 1.0, 0.42, 0.36, 1
                                 text_color_focus: 0.1, 0.1, 0.12, 1
                                 hint_text_color_focus: 0.5, 0.55, 0.55, 1
@@ -541,9 +638,10 @@ ScreenManager:
                             MDTextField:
                                 id: phone_input
                                 hint_text: "Mobile Number"
-                                size_hint_x: 0.75
+                                size_hint_x: 0.72
                                 mode: "rectangle"
                                 input_filter: "int"
+                                pos_hint: {"center_y": 0.5}
                                 line_color_focus: 1.0, 0.42, 0.36, 1
                                 text_color_focus: 0.1, 0.1, 0.12, 1
 
@@ -596,7 +694,7 @@ ScreenManager:
                         MDRaisedButton:
                             text: "Send OTP & Log In"
                             md_bg_color: 1.0, 0.42, 0.36, 1
-                            text_color: 1, 1, 1, 1
+                            text_color: 0.08, 0.08, 0.1, 1
                             bold: True
                             size_hint_x: 1
                             height: dp(44)
@@ -933,7 +1031,7 @@ ScreenManager:
                                 
                                 SafeIconButton:
                                     icon: "cog-outline"
-                                    icon_color: 0.1, 0.1, 0.12, 1
+                                    icon_color: 0.95, 0.95, 0.98, 1
                                     size_hint: None, None
                                     size: dp(40), dp(40)
                                     pos_hint: {"center_y": 0.5}
@@ -941,14 +1039,16 @@ ScreenManager:
 
                                 MDCard:
                                     size_hint: None, None
-                                    size: dp(90), dp(32)
+                                    size: dp(92), dp(32)
                                     radius: [dp(8)]
-                                    md_bg_color: 1, 1, 1, 1
-                                    line_color: 0.9, 0.91, 0.94, 1
+                                    md_bg_color: 0.13, 0.13, 0.16, 1
+                                    line_color: 0.85, 0.65, 0.13, 0.4
                                     line_width: 1
                                     elevation: 0
                                     pos_hint: {"center_y": 0.5}
                                     padding: [dp(4), 0, dp(4), 0]
+                                    ripple_behavior: True
+                                    on_release: app.switch_tab("coupons")
                                     MDBoxLayout:
                                         orientation: 'horizontal'
                                         spacing: dp(4)
@@ -956,7 +1056,7 @@ ScreenManager:
                                             size_hint: None, None
                                             size: dp(22), dp(22)
                                             radius: [dp(6)]
-                                            md_bg_color: 1.0, 0.42, 0.36, 1.0
+                                            md_bg_color: 0.85, 0.65, 0.13, 1.0
                                             pos_hint: {"center_y": 0.5}
                                             elevation: 0
                                             MDLabel:
@@ -966,13 +1066,13 @@ ScreenManager:
                                                 halign: "center"
                                                 valign: "middle"
                                                 theme_text_color: "Custom"
-                                                text_color: 1, 1, 1, 1
+                                                text_color: 0.08, 0.08, 0.1, 1
                                         MDLabel:
                                             text: str(app.user_points)
                                             font_style: "Body2"
                                             bold: True
                                             theme_text_color: "Custom"
-                                            text_color: 0.0, 0.55, 1.0, 1.0
+                                            text_color: 0.95, 0.82, 0.35, 1.0
                                             valign: "middle"
 
                                 Widget:
@@ -983,10 +1083,10 @@ ScreenManager:
                                     bold: True
                                     halign: "center"
                                     theme_text_color: "Custom"
-                                    text_color: 1.0, 0.42, 0.36, 1.0
+                                    text_color: 0.85, 0.65, 0.13, 1.0
                                     pos_hint: {"center_y": 0.5}
                                     size_hint_x: None
-                                    width: dp(110)
+                                    width: dp(112)
 
                                 Widget:
 
@@ -996,18 +1096,19 @@ ScreenManager:
                                     pos_hint: {"center_y": 0.5}
                                     SafeIconButton:
                                         icon: "bell-outline"
-                                        icon_color: 0.1, 0.1, 0.12, 1
+                                        icon_color: 0.95, 0.95, 0.98, 1
                                         pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                        on_release: app.show_dialog("Notifications", "You have 68 unread notifications from Payke hub.")
+                                        on_release: app.open_notifications_dialog()
                                     MDCard:
                                         size_hint: None, None
                                         size: dp(16), dp(16)
-                                        radius: [dp(4)]
-                                        md_bg_color: 1.0, 0.3, 0.3, 1
+                                        radius: [dp(8)]
+                                        md_bg_color: 0.76, 0.12, 0.18, 1
                                         elevation: 0
+                                        opacity: 1 if app.unread_notifications > 0 else 0
                                         pos_hint: {"center_x": 0.75, "center_y": 0.75}
                                         MDLabel:
-                                            text: "68"
+                                            text: str(app.unread_notifications)
                                             font_style: "Caption"
                                             font_size: "9sp"
                                             bold: True
@@ -1018,22 +1119,24 @@ ScreenManager:
 
                                 MDCard:
                                     size_hint: None, None
-                                    size: dp(34), dp(34)
+                                    size: dp(36), dp(36)
                                     radius: [dp(10)]
-                                    md_bg_color: 1.0, 0.9, 0.88, 1
-                                    line_color: 1.0, 0.42, 0.36, 0.3
+                                    md_bg_color: 0.85, 0.65, 0.13, 0.16
+                                    line_color: 0.85, 0.65, 0.13, 0.5
                                     line_width: 1
                                     elevation: 0
                                     pos_hint: {"center_y": 0.5}
                                     ripple_behavior: True
                                     on_release: app.switch_tab("my_page")
-                                    MDIcon:
-                                        icon: "sheep"
-                                        theme_text_color: "Custom"
-                                        text_color: 1.0, 0.42, 0.36, 1
-                                        font_size: "20sp"
-                                        pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                        halign: "center"
+                                    AnchorLayout:
+                                        anchor_x: "center"
+                                        anchor_y: "center"
+                                        MDIcon:
+                                            icon: "clover"
+                                            theme_text_color: "Custom"
+                                            text_color: 0.85, 0.65, 0.13, 1
+                                            font_size: "20sp"
+                                            halign: "center"
 
                             ResponsiveScrollView:
                                 id: home_scroll
@@ -1284,10 +1387,10 @@ ScreenManager:
                                     MDCard:
                                         orientation: 'horizontal'
                                         size_hint_y: None
-                                        height: dp(135)
+                                        height: dp(140)
                                         radius: [dp(20)]
-                                        md_bg_color: 1.0, 0.95, 0.93, 1
-                                        line_color: 1.0, 0.85, 0.8, 1
+                                        md_bg_color: 0.16, 0.11, 0.13, 1
+                                        line_color: 0.85, 0.65, 0.13, 0.45
                                         line_width: 1
                                         elevation: 0
                                         padding: dp(14)
@@ -1299,91 +1402,117 @@ ScreenManager:
                                             size_hint_x: 0.65
 
                                             MDLabel:
-                                                text: "LUCKY ROULETTE"
+                                                text: "LUCKY CLOVER ROULETTE"
                                                 font_style: "Overline"
                                                 bold: True
                                                 theme_text_color: "Custom"
-                                                text_color: 1.0, 0.42, 0.36, 1
+                                                text_color: 0.85, 0.65, 0.13, 1
 
                                             MDLabel:
-                                                text: "Up to 3 times a day!"
+                                                text: "Up to 3 spins a day!"
                                                 font_style: "Subtitle2"
                                                 bold: True
                                                 theme_text_color: "Custom"
-                                                text_color: 0.1, 0.1, 0.12, 1
+                                                text_color: 0.95, 0.95, 0.98, 1
 
                                             MDLabel:
-                                                text: "Spin to win extra points!"
+                                                text: "Spin the Grimoire wheel for points!"
                                                 font_style: "Caption"
                                                 theme_text_color: "Custom"
-                                                text_color: 0.4, 0.4, 0.45, 1
+                                                text_color: 0.72, 0.72, 0.78, 1
 
                                             Widget:
 
                                             MDRaisedButton:
                                                 text: "Spin Now"
-                                                md_bg_color: 1.0, 0.42, 0.36, 1
-                                                text_color: 1, 1, 1, 1
+                                                md_bg_color: 0.85, 0.65, 0.13, 1
+                                                text_color: 0.08, 0.08, 0.1, 1
                                                 font_style: "Button"
                                                 bold: True
                                                 size_hint_y: None
-                                                height: dp(30)
+                                                height: dp(32)
                                                 on_release: app.spin_roulette()
 
                                         MDCard:
                                             size_hint: None, None
-                                            size: dp(90), dp(90)
-                                            radius: [dp(24)]
-                                            md_bg_color: 1.0, 0.85, 0.8, 0.4
+                                            size: dp(84), dp(84)
+                                            radius: [dp(22)]
+                                            md_bg_color: 0.85, 0.65, 0.13, 0.15
+                                            line_color: 0.85, 0.65, 0.13, 0.35
+                                            line_width: 1
                                             elevation: 0
                                             pos_hint: {"center_y": 0.5}
-                                            MDIcon:
-                                                icon: "clover"
-                                                theme_text_color: "Custom"
-                                                text_color: 1.0, 0.42, 0.36, 1
-                                                font_size: "38sp"
-                                                pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                                halign: "center"
+                                            AnchorLayout:
+                                                anchor_x: "center"
+                                                anchor_y: "center"
+                                                MDIcon:
+                                                    icon: "clover"
+                                                    theme_text_color: "Custom"
+                                                    text_color: 0.85, 0.65, 0.13, 1
+                                                    font_size: "42sp"
+                                                    halign: "center"
 
                                     MDCard:
                                         orientation: 'horizontal'
                                         size_hint_y: None
                                         height: dp(100)
                                         radius: [dp(20)]
-                                        md_bg_color: 0.9, 0.95, 1.0, 1
-                                        line_color: 0.8, 0.9, 1.0, 1
+                                        md_bg_color: 0.12, 0.13, 0.18, 1
+                                        line_color: 0.76, 0.12, 0.18, 0.45
                                         line_width: 1
                                         elevation: 0
                                         padding: dp(14)
                                         spacing: dp(10)
+                                        ripple_behavior: True
+                                        on_release: app.play_game()
 
                                         MDBoxLayout:
                                             orientation: 'vertical'
                                             spacing: dp(4)
-                                            size_hint_x: 0.7
+                                            size_hint_x: 0.72
 
                                             MDLabel:
-                                                text: "Earn points by playing games!"
+                                                text: "Earn points by playing mini-games!"
                                                 font_style: "Subtitle2"
                                                 bold: True
                                                 theme_text_color: "Custom"
-                                                text_color: 0.0, 0.55, 1.0, 1
+                                                text_color: 0.95, 0.95, 0.98, 1
+
+                                            MDLabel:
+                                                text: "Play Tic-Tac-Toe & Medical Memory Match"
+                                                font_style: "Caption"
+                                                theme_text_color: "Custom"
+                                                text_color: 0.7, 0.72, 0.78, 1
 
                                             Widget:
 
-                                            MDTextButton:
-                                                text: "Learn More >"
+                                            MDLabel:
+                                                text: "Play Now  >"
                                                 theme_text_color: "Custom"
-                                                text_color: 0.0, 0.55, 1.0, 1
+                                                text_color: 0.85, 0.65, 0.13, 1
+                                                font_style: "Caption"
                                                 bold: True
-                                                on_release: app.play_game()
+                                                size_hint_y: None
+                                                height: dp(18)
 
-                                        MDIcon:
-                                            icon: "controller-classic"
-                                            theme_text_color: "Custom"
-                                            text_color: 0.0, 0.55, 1.0, 1
-                                            font_size: "36sp"
+                                        MDCard:
+                                            size_hint: None, None
+                                            size: dp(54), dp(54)
+                                            radius: [dp(16)]
+                                            md_bg_color: 0.76, 0.12, 0.18, 0.16
+                                            line_color: 0.76, 0.12, 0.18, 0.4
+                                            line_width: 1
+                                            elevation: 0
                                             pos_hint: {"center_y": 0.5}
+                                            AnchorLayout:
+                                                anchor_x: "center"
+                                                anchor_y: "center"
+                                                MDIcon:
+                                                    icon: "controller-classic"
+                                                    theme_text_color: "Custom"
+                                                    text_color: 0.92, 0.3, 0.36, 1
+                                                    font_size: "28sp"
+                                                    halign: "center"
 
                                     MDLabel:
                                         text: "Recommended for you"
@@ -1419,7 +1548,7 @@ ScreenManager:
                                     halign: "center"
                                 SafeIconButton:
                                     icon: "bell-outline"
-                                    on_release: app.show_dialog("Notifications", "No notifications.")
+                                    on_release: app.open_notifications_dialog()
                             
                             ResponsiveScrollView:
                                 MDGridLayout:
@@ -1448,7 +1577,7 @@ ScreenManager:
                                     halign: "center"
                                 SafeIconButton:
                                     icon: "bell-outline"
-                                    on_release: app.show_dialog("Notifications", "No notifications.")
+                                    on_release: app.open_notifications_dialog()
                             
                             ResponsiveScrollView:
                                 MDGridLayout:
@@ -1477,7 +1606,7 @@ ScreenManager:
                                     halign: "center"
                                 SafeIconButton:
                                     icon: "bell-outline"
-                                    on_release: app.show_dialog("Notifications", "No notifications.")
+                                    on_release: app.open_notifications_dialog()
                             
                             ResponsiveScrollView:
                                 MDGridLayout:
@@ -1527,12 +1656,14 @@ ScreenManager:
                                     elevation: 0
                                     ripple_behavior: True
                                     on_release: app.execute_search()
-                                    MDIcon:
-                                        icon: "magnify"
-                                        theme_text_color: "Custom"
-                                        text_color: 1, 1, 1, 1
-                                        pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                        halign: "center"
+                                    AnchorLayout:
+                                        anchor_x: "center"
+                                        anchor_y: "center"
+                                        MDIcon:
+                                            icon: "magnify"
+                                            theme_text_color: "Custom"
+                                            text_color: 0.08, 0.08, 0.1, 1
+                                            halign: "center"
 
                             MDBoxLayout:
                                 size_hint_y: None
@@ -1546,8 +1677,8 @@ ScreenManager:
                                 MDRaisedButton:
                                     id: search_source_btn
                                     text: "Local Database"
-                                    md_bg_color: 0.9, 0.92, 0.94, 1
-                                    text_color: 0.1, 0.1, 0.12, 1
+                                    md_bg_color: 0.18, 0.18, 0.22, 1
+                                    text_color: 0.95, 0.95, 0.98, 1
                                     size_hint_x: 0.75
                                     on_release: app.toggle_search_source()
 
@@ -1628,14 +1759,15 @@ ScreenManager:
                                 padding: [dp(10), dp(10), dp(10), 0]
 
                                 MDRaisedButton:
-                                    text: "📸 Capture Frame & Scan Barcode"
-                                    md_bg_color: 1.0, 0.42, 0.36, 1
-                                    text_color: 1, 1, 1, 1
+                                    text: "Capture Frame & Scan Barcode"
+                                    md_bg_color: 0.85, 0.65, 0.13, 1
+                                    text_color: 0.08, 0.08, 0.1, 1
+                                    bold: True
                                     size_hint_x: 1
                                     on_release: app.capture_and_scan()
 
                                 MDLabel:
-                                    text: "— OR ENTER MANUALLY —"
+                                    text: "— OR ENTER BARCODE MANUALLY —"
                                     halign: "center"
                                     theme_text_color: "Secondary"
                                     font_style: "Caption"
@@ -1647,25 +1779,35 @@ ScreenManager:
 
                                     MDTextField:
                                         id: manual_barcode_field
-                                        hint_text: "Type barcode number (UPC/EAN)..."
+                                        hint_text: "Type UPC/EAN (e.g. 4987306054233)"
                                         mode: "rectangle"
-                                        line_color_focus: 1.0, 0.42, 0.36, 1
+                                        line_color_focus: 0.85, 0.65, 0.13, 1
                                         size_hint_x: 0.8
+                                        on_text_validate: app.execute_manual_scan()
 
                                     MDCard:
                                         size_hint: None, None
                                         size: dp(48), dp(48)
                                         radius: [dp(14)]
-                                        md_bg_color: 1.0, 0.42, 0.36, 1
+                                        md_bg_color: 0.85, 0.65, 0.13, 1
                                         elevation: 0
                                         ripple_behavior: True
                                         on_release: app.execute_manual_scan()
-                                        MDIcon:
-                                            icon: "arrow-right-bold"
-                                            theme_text_color: "Custom"
-                                            text_color: 1, 1, 1, 1
-                                            pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                            halign: "center"
+                                        AnchorLayout:
+                                            anchor_x: "center"
+                                            anchor_y: "center"
+                                            MDIcon:
+                                                icon: "arrow-right-bold"
+                                                theme_text_color: "Custom"
+                                                text_color: 0.08, 0.08, 0.1, 1
+                                                halign: "center"
+
+                                MDTextButton:
+                                    text: "Try Demo Scan (Pabron Gold A)"
+                                    theme_text_color: "Custom"
+                                    text_color: 0.85, 0.65, 0.13, 1
+                                    pos_hint: {"center_x": 0.5}
+                                    on_release: app.trigger_demo_barcode()
 
                     Screen:
                         name: "my_page"
@@ -1686,7 +1828,7 @@ ScreenManager:
                                     halign: "center"
                                 SafeIconButton:
                                     icon: "bell-outline"
-                                    on_release: app.show_dialog("Notifications", "No notifications.")
+                                    on_release: app.open_notifications_dialog()
 
                             ResponsiveScrollView:
                                 do_scroll_x: False
@@ -1731,14 +1873,16 @@ ScreenManager:
 
                                         MDCard:
                                             size_hint: None, None
-                                            size: dp(110), dp(36)
+                                            size: dp(114), dp(36)
                                             radius: [dp(10)]
-                                            md_bg_color: 0.93, 0.96, 1.0, 1
-                                            line_color: 0.0, 0.55, 1.0, 0.3
+                                            md_bg_color: 0.13, 0.13, 0.16, 1
+                                            line_color: 0.85, 0.65, 0.13, 0.45
                                             line_width: 1
                                             elevation: 0
                                             pos_hint: {"center_y": 0.5}
                                             padding: [dp(8), 0, dp(8), 0]
+                                            ripple_behavior: True
+                                            on_release: app.switch_tab("coupons")
                                             MDBoxLayout:
                                                 orientation: 'horizontal'
                                                 spacing: dp(6)
@@ -1746,7 +1890,7 @@ ScreenManager:
                                                     size_hint: None, None
                                                     size: dp(22), dp(22)
                                                     radius: [dp(6)]
-                                                    md_bg_color: 1.0, 0.42, 0.36, 1
+                                                    md_bg_color: 0.85, 0.65, 0.13, 1
                                                     pos_hint: {"center_y": 0.5}
                                                     elevation: 0
                                                     MDLabel:
@@ -1756,13 +1900,13 @@ ScreenManager:
                                                         halign: "center"
                                                         valign: "middle"
                                                         theme_text_color: "Custom"
-                                                        text_color: 1, 1, 1, 1
+                                                        text_color: 0.08, 0.08, 0.1, 1
                                                 MDLabel:
                                                     text: str(app.user_points)
                                                     font_style: "Subtitle1"
                                                     bold: True
                                                     theme_text_color: "Custom"
-                                                    text_color: 0.0, 0.55, 1.0, 1
+                                                    text_color: 0.95, 0.82, 0.35, 1
                                                     valign: "middle"
 
                                     MDCard:
@@ -1770,41 +1914,55 @@ ScreenManager:
                                         size_hint_y: None
                                         height: dp(90)
                                         radius: [dp(16)]
-                                        md_bg_color: 0.95, 0.9, 1.0, 1
-                                        line_color: 0.8, 0.7, 0.95, 1
+                                        md_bg_color: 0.16, 0.12, 0.18, 1
+                                        line_color: 0.85, 0.65, 0.13, 0.4
                                         line_width: 1
                                         elevation: 1
                                         padding: dp(12)
                                         spacing: dp(10)
+                                        ripple_behavior: True
+                                        on_release: app.show_invite_dialog()
                                         
                                         MDBoxLayout:
                                             orientation: 'vertical'
                                             spacing: dp(2)
-                                            size_hint_x: 0.7
+                                            size_hint_x: 0.72
                                             MDLabel:
                                                 text: "Invite Friends, Get 500 Points!"
                                                 font_style: "Subtitle2"
                                                 bold: True
                                                 theme_text_color: "Custom"
-                                                text_color: 0.7, 0.4, 0.95, 1
+                                                text_color: 0.85, 0.65, 0.13, 1
                                             MDLabel:
-                                                text: "Share the joy! Invite friends today."
+                                                text: "Tap to view your referral code & bonus."
                                                 font_style: "Caption"
                                                 theme_text_color: "Secondary"
-                                        MDIcon:
-                                            icon: "gift-outline"
-                                            theme_text_color: "Custom"
-                                            text_color: 0.7, 0.4, 0.95, 1
-                                            font_size: "32sp"
+                                        MDCard:
+                                            size_hint: None, None
+                                            size: dp(52), dp(52)
+                                            radius: [dp(16)]
+                                            md_bg_color: 0.85, 0.65, 0.13, 0.16
+                                            line_color: 0.85, 0.65, 0.13, 0.4
+                                            line_width: 1
+                                            elevation: 0
                                             pos_hint: {"center_y": 0.5}
+                                            AnchorLayout:
+                                                anchor_x: "center"
+                                                anchor_y: "center"
+                                                MDIcon:
+                                                    icon: "gift-outline"
+                                                    theme_text_color: "Custom"
+                                                    text_color: 0.85, 0.65, 0.13, 1
+                                                    font_size: "28sp"
+                                                    halign: "center"
 
                                     MDCard:
                                         orientation: 'vertical'
                                         size_hint_y: None
-                                        height: dp(270)
+                                        height: self.minimum_height
                                         radius: [dp(16)]
                                         md_bg_color: 1, 1, 1, 1
-                                        line_color: 0.9, 0.91, 0.94, 1
+                                        line_color: 0.22, 0.22, 0.26, 1
                                         line_width: 1
                                         elevation: 1
                                         padding: [dp(4), dp(8), dp(4), dp(8)]
@@ -1816,43 +1974,43 @@ ScreenManager:
                                             IconLeftWidget:
                                                 icon: "bookmark-outline"
                                                 theme_text_color: "Custom"
-                                                text_color: 1.0, 0.42, 0.36, 1
+                                                text_color: 0.85, 0.65, 0.13, 1
                                             IconRightWidget:
                                                 icon: "chevron-right"
                                                 theme_text_color: "Custom"
                                                 text_color: 0.7, 0.7, 0.7, 1
 
                                         OneLineAvatarIconListItem:
-                                            text: "History"
-                                            on_release: app.show_dialog("History", "No scan history recorded yet.")
+                                            text: "Scan & View History"
+                                            on_release: app.show_history_dialog()
                                             IconLeftWidget:
                                                 icon: "history"
                                                 theme_text_color: "Custom"
-                                                text_color: 0.0, 0.55, 1.0, 1
+                                                text_color: 0.76, 0.12, 0.18, 1
                                             IconRightWidget:
                                                 icon: "chevron-right"
                                                 theme_text_color: "Custom"
                                                 text_color: 0.7, 0.7, 0.7, 1
 
                                         OneLineAvatarIconListItem:
-                                            text: "Account Settings"
+                                            text: "Gemini AI API Key"
                                             on_release: app.show_key_dialog()
                                             IconLeftWidget:
-                                                icon: "account-cog-outline"
+                                                icon: "key-variant"
                                                 theme_text_color: "Custom"
-                                                text_color: 0.7, 0.4, 0.95, 1
+                                                text_color: 0.85, 0.65, 0.13, 1
                                             IconRightWidget:
                                                 icon: "chevron-right"
                                                 theme_text_color: "Custom"
                                                 text_color: 0.7, 0.7, 0.7, 1
 
                                         OneLineAvatarIconListItem:
-                                            text: "Redeem points for rewards"
+                                            text: "Redeem Points & Vouchers"
                                             on_release: app.switch_tab("coupons")
                                             IconLeftWidget:
                                                 icon: "ticket-percent-outline"
                                                 theme_text_color: "Custom"
-                                                text_color: 1.0, 0.6, 0.1, 1
+                                                text_color: 0.95, 0.65, 0.15, 1
                                             IconRightWidget:
                                                 icon: "chevron-right"
                                                 theme_text_color: "Custom"
@@ -1860,11 +2018,11 @@ ScreenManager:
 
                                         OneLineAvatarIconListItem:
                                             text: "System Settings"
-                                            on_release: app.show_dialog("Settings", "Change language, notifications or privacy settings here.")
+                                            on_release: app.show_settings_dialog()
                                             IconLeftWidget:
                                                 icon: "cog-outline"
                                                 theme_text_color: "Custom"
-                                                text_color: 0.5, 0.55, 0.55, 1
+                                                text_color: 0.7, 0.72, 0.78, 1
                                             IconRightWidget:
                                                 icon: "chevron-right"
                                                 theme_text_color: "Custom"
@@ -1872,10 +2030,10 @@ ScreenManager:
 
                                     MDCard:
                                         size_hint: (0.7, None)
-                                        height: dp(40)
+                                        height: dp(42)
                                         radius: [dp(12)]
-                                        md_bg_color: 1, 1, 1, 1
-                                        line_color: 0.7, 0.7, 0.7, 1
+                                        md_bg_color: 0.16, 0.11, 0.12, 1
+                                        line_color: 0.76, 0.12, 0.18, 0.6
                                         line_width: 1
                                         elevation: 0
                                         pos_hint: {"center_x": 0.5}
@@ -1887,7 +2045,7 @@ ScreenManager:
                                             valign: "middle"
                                             bold: True
                                             theme_text_color: "Custom"
-                                            text_color: 0.5, 0.55, 0.55, 1
+                                            text_color: 0.92, 0.45, 0.48, 1
 
                     Screen:
                         name: "chat"
@@ -1905,14 +2063,14 @@ ScreenManager:
                                     on_release: app.switch_tab("home")
                                 MDRaisedButton:
                                     id: chat_persona_btn
-                                    text: "🩺 AI Health Consultant"
-                                    md_bg_color: 0.9, 0.92, 0.94, 1
-                                    text_color: 0.1, 0.1, 0.12, 1
+                                    text: "AI Health Consultant"
+                                    md_bg_color: 0.18, 0.18, 0.22, 1
+                                    text_color: 0.95, 0.95, 0.98, 1
                                     size_hint_x: 0.6
                                     on_release: app.toggle_chat_persona()
                                 MDRaisedButton:
                                     text: "Clear"
-                                    md_bg_color: 0.8, 0.2, 0.2, 1
+                                    md_bg_color: 0.76, 0.12, 0.18, 1
                                     text_color: 1, 1, 1, 1
                                     size_hint_x: 0.2
                                     on_release: app.clear_chat()
@@ -1947,12 +2105,14 @@ ScreenManager:
                                     elevation: 0
                                     ripple_behavior: True
                                     on_release: app.send_chat_message()
-                                    MDIcon:
-                                        icon: "send"
-                                        theme_text_color: "Custom"
-                                        text_color: 1, 1, 1, 1
-                                        pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                                        halign: "center"
+                                    AnchorLayout:
+                                        anchor_x: "center"
+                                        anchor_y: "center"
+                                        MDIcon:
+                                            icon: "send"
+                                            theme_text_color: "Custom"
+                                            text_color: 0.08, 0.08, 0.1, 1
+                                            halign: "center"
 
                     Screen:
                         name: "ranking"
@@ -1973,7 +2133,7 @@ ScreenManager:
                                     halign: "center"
                                 SafeIconButton:
                                     icon: "bell-outline"
-                                    on_release: app.show_dialog("Notifications", "No notifications.")
+                                    on_release: app.open_notifications_dialog()
                             
                             ResponsiveScrollView:
                                 size_hint_y: None
@@ -1996,10 +2156,10 @@ ScreenManager:
 
                 MDFloatLayout:
                     size_hint_y: None
-                    height: dp(60)
+                    height: dp(62)
                     canvas.before:
                         Color:
-                            rgba: 0.9, 0.91, 0.94, 1
+                            rgba: 0.22, 0.22, 0.26, 1
                         Line:
                             points: 0, self.height, self.width, self.height
                             width: 1
@@ -2007,7 +2167,7 @@ ScreenManager:
                     MDCard:
                         size_hint: 1, 1
                         radius: [0, 0, 0, 0]
-                        md_bg_color: 1, 1, 1, 1
+                        md_bg_color: 0.10, 0.10, 0.12, 1
                         elevation: 0
 
                         MDBoxLayout:
@@ -2024,7 +2184,7 @@ ScreenManager:
                                 MDIcon:
                                     icon: "home"
                                     theme_text_color: "Custom"
-                                    text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "home" else (0.5, 0.55, 0.55, 1.0)
+                                    text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "home" else (0.62, 0.62, 0.68, 1.0)
                                     font_size: "20sp"
                                     pos_hint: {"center_x": 0.5}
                                     halign: "center"
@@ -2034,7 +2194,7 @@ ScreenManager:
                                     font_size: "9sp"
                                     halign: "center"
                                     theme_text_color: "Custom"
-                                    text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "home" else (0.5, 0.55, 0.55, 1.0)
+                                    text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "home" else (0.62, 0.62, 0.68, 1.0)
 
                             MDRelativeLayout:
                                 size_hint_x: 0.2
@@ -2045,7 +2205,7 @@ ScreenManager:
                                     MDIcon:
                                         icon: "card-text"
                                         theme_text_color: "Custom"
-                                        text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "articles" else (0.5, 0.55, 0.55, 1.0)
+                                        text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "articles" else (0.62, 0.62, 0.68, 1.0)
                                         font_size: "20sp"
                                         pos_hint: {"center_x": 0.5}
                                         halign: "center"
@@ -2055,16 +2215,16 @@ ScreenManager:
                                         font_size: "9sp"
                                         halign: "center"
                                         theme_text_color: "Custom"
-                                        text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "articles" else (0.5, 0.55, 0.55, 1.0)
+                                        text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "articles" else (0.62, 0.62, 0.68, 1.0)
                                 MDCard:
                                     size_hint: None, None
-                                    size: dp(15), dp(15)
+                                    size: dp(16), dp(14)
                                     radius: [dp(6)]
-                                    md_bg_color: 1.0, 0.3, 0.3, 1
+                                    md_bg_color: 0.76, 0.12, 0.18, 1
                                     elevation: 0
-                                    pos_hint: {"center_x": 0.65, "center_y": 0.75}
+                                    pos_hint: {"center_x": 0.68, "center_y": 0.76}
                                     MDLabel:
-                                        text: "18"
+                                        text: "4"
                                         font_style: "Caption"
                                         font_size: "8sp"
                                         bold: True
@@ -2085,7 +2245,7 @@ ScreenManager:
                                     MDIcon:
                                         icon: "ticket-percent"
                                         theme_text_color: "Custom"
-                                        text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "coupons" else (0.5, 0.55, 0.55, 1.0)
+                                        text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "coupons" else (0.62, 0.62, 0.68, 1.0)
                                         font_size: "20sp"
                                         pos_hint: {"center_x": 0.5}
                                         halign: "center"
@@ -2095,23 +2255,23 @@ ScreenManager:
                                         font_size: "9sp"
                                         halign: "center"
                                         theme_text_color: "Custom"
-                                        text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "coupons" else (0.5, 0.55, 0.55, 1.0)
+                                        text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "coupons" else (0.62, 0.62, 0.68, 1.0)
                                 MDCard:
                                     size_hint: None, None
-                                    size: dp(22), dp(14)
+                                    size: dp(24), dp(14)
                                     radius: [dp(5)]
-                                    md_bg_color: 1.0, 0.55, 0.0, 1
+                                    md_bg_color: 0.85, 0.65, 0.13, 1
                                     elevation: 0
-                                    pos_hint: {"center_x": 0.7, "center_y": 0.75}
+                                    pos_hint: {"center_x": 0.72, "center_y": 0.76}
                                     MDLabel:
-                                        text: "49%"
+                                        text: "VIP"
                                         font_style: "Caption"
                                         font_size: "7sp"
                                         bold: True
                                         halign: "center"
                                         valign: "middle"
                                         theme_text_color: "Custom"
-                                        text_color: 1, 1, 1, 1
+                                        text_color: 0.08, 0.08, 0.1, 1
 
                             MDCard:
                                 orientation: 'vertical'
@@ -2123,7 +2283,7 @@ ScreenManager:
                                 MDIcon:
                                     icon: "magnify"
                                     theme_text_color: "Custom"
-                                    text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "search" else (0.5, 0.55, 0.55, 1.0)
+                                    text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "search" else (0.62, 0.62, 0.68, 1.0)
                                     font_size: "20sp"
                                     pos_hint: {"center_x": 0.5}
                                     halign: "center"
@@ -2133,25 +2293,29 @@ ScreenManager:
                                     font_size: "9sp"
                                     halign: "center"
                                     theme_text_color: "Custom"
-                                    text_color: (1.0, 0.42, 0.36, 1.0) if app.active_tab == "search" else (0.5, 0.55, 0.55, 1.0)
+                                    text_color: (0.85, 0.65, 0.13, 1.0) if app.active_tab == "search" else (0.62, 0.62, 0.68, 1.0)
 
                     MDCard:
                         size_hint: None, None
                         size: dp(60), dp(60)
                         radius: [dp(30)]
-                        md_bg_color: 1.0, 0.42, 0.36, 1.0
+                        md_bg_color: 0.85, 0.65, 0.13, 1.0
+                        line_color: 0.08, 0.08, 0.1, 1
+                        line_width: 2
                         elevation: 4
                         pos_hint: {"center_x": 0.5}
                         y: dp(14)
                         ripple_behavior: True
                         on_release: app.switch_tab("scanner")
-                        MDIcon:
-                            icon: "barcode-scan"
-                            theme_text_color: "Custom"
-                            text_color: 1, 1, 1, 1
-                            font_size: "24sp"
-                            pos_hint: {"center_x": 0.5, "center_y": 0.5}
-                            halign: "center"
+                        AnchorLayout:
+                            anchor_x: "center"
+                            anchor_y: "center"
+                            MDIcon:
+                                icon: "barcode-scan"
+                                theme_text_color: "Custom"
+                                text_color: 0.08, 0.08, 0.1, 1
+                                font_size: "26sp"
+                                halign: "center"
 
     Screen:
         name: "details_screen"
@@ -2164,11 +2328,13 @@ ScreenManager:
                 title: "Product Details"
                 anchor_title: "left"
                 elevation: 1
-                md_bg_color: 1, 1, 1, 1
-                specific_text_color: 1.0, 0.42, 0.36, 1
+                md_bg_color: 0.10, 0.10, 0.12, 1
+                specific_text_color: 0.85, 0.65, 0.13, 1
                 left_action_items: [["arrow-left", lambda x: app.go_back_to_main()]]
+                right_action_items: [["bookmark-outline", lambda x: app.toggle_current_med_wishlist()]]
 
             ResponsiveScrollView:
+                id: details_scroll
                 do_scroll_x: False
                 MDBoxLayout:
                     orientation: 'vertical'
@@ -2243,7 +2409,7 @@ ScreenManager:
                                 padding: [0, dp(2), 0, dp(2)]
 
                     MDSeparator:
-                        color: 0.9, 0.91, 0.94, 1
+                        color: 0.22, 0.22, 0.26, 1
 
                     MDBoxLayout:
                         id: details_info_container
@@ -2255,31 +2421,8 @@ ScreenManager:
 
 # ==================== HELPER LAYOUT CLASSES ====================
 class NonBlockingCard(MDCard):
-    """MDCard subclass that does not block ScrollView scrolling when dragged."""
-    def on_touch_down(self, touch):
-        if self.collide_point(*touch.pos):
-            touch.ud[f'nb_card_touch_{id(self)}'] = touch.pos
-        return super().on_touch_down(touch)
-
-    def on_touch_move(self, touch):
-        key = f'nb_card_touch_{id(self)}'
-        if key in touch.ud:
-            down_pos = touch.ud[key]
-            if abs(touch.x - down_pos[0]) > dp(8) or abs(touch.y - down_pos[1]) > dp(8):
-                if touch.grab_current is self:
-                    touch.ungrab(self)
-                return False
-        return super().on_touch_move(touch)
-
-    def on_touch_up(self, touch):
-        key = f'nb_card_touch_{id(self)}'
-        if key in touch.ud:
-            down_pos = touch.ud[key]
-            if abs(touch.x - down_pos[0]) > dp(8) or abs(touch.y - down_pos[1]) > dp(8):
-                if touch.grab_current is self:
-                    touch.ungrab(self)
-                return True
-        return super().on_touch_up(touch)
+    """MDCard subclass cleanly paired with ResponsiveScrollView for drag-safe taps."""
+    pass
 
 
 class CountryChip(NonBlockingCard):
@@ -2292,10 +2435,10 @@ class CountryChip(NonBlockingCard):
         
         self.orientation = 'horizontal'
         self.size_hint = (None, None)
-        self.width = max(dp(85), len(text) * 8 + dp(28))
+        self.width = max(dp(85), dp(len(text) * 8 + 28))
         self.height = dp(36)
-        self.radius = [16, 16, 16, 16]
-        self.padding = [10, 4, 10, 4]
+        self.radius = [dp(16)] * 4
+        self.padding = [dp(10), dp(4), dp(10), dp(4)]
         self.elevation = 0
         self.ripple_behavior = True
         
@@ -2306,7 +2449,7 @@ class CountryChip(NonBlockingCard):
             valign="middle",
             halign="center",
             size_hint_y=None,
-            height=20,
+            height=dp(20),
             pos_hint={"center_y": 0.5}
         )
         self.add_widget(self.label_widget)
@@ -2321,12 +2464,12 @@ class CountryChip(NonBlockingCard):
         if self.active:
             self.md_bg_color = active_color
             self.line_color = active_color
-            self.label_widget.text_color = (1, 1, 1, 1)
+            self.label_widget.text_color = (0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1)
             self.label_widget.theme_text_color = "Custom"
         else:
-            self.md_bg_color = (0.18, 0.18, 0.2, 0.6) if is_dark else (0.9, 0.92, 0.94, 0.6)
-            self.line_color = (0.25, 0.25, 0.28, 0.4) if is_dark else (0.85, 0.87, 0.9, 0.4)
-            self.label_widget.text_color = (0.75, 0.75, 0.8, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
+            self.md_bg_color = (0.18, 0.18, 0.2, 0.85) if is_dark else (0.9, 0.92, 0.94, 0.6)
+            self.line_color = (0.28, 0.28, 0.32, 0.6) if is_dark else (0.85, 0.87, 0.9, 0.4)
+            self.label_widget.text_color = (0.82, 0.82, 0.88, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
             self.label_widget.theme_text_color = "Custom"
             
     def trigger_select(self):
@@ -2345,18 +2488,18 @@ class CategoryChip(NonBlockingCard):
         
         self.orientation = 'horizontal'
         self.size_hint = (None, None)
-        self.width = max(dp(110), len(text) * 8 + dp(48))
+        self.width = max(dp(110), dp(len(text) * 8 + 48))
         self.height = dp(36)
-        self.radius = [16, 16, 16, 16]
-        self.padding = [10, 4, 10, 4]
-        self.spacing = 8
+        self.radius = [dp(16)] * 4
+        self.padding = [dp(10), dp(4), dp(10), dp(4)]
+        self.spacing = dp(8)
         self.elevation = 0
         self.ripple_behavior = True
         
         self.icon_widget = MDIcon(
             icon=icon_name,
             size_hint=(None, None),
-            size=(20, 20),
+            size=(dp(20), dp(20)),
             pos_hint={"center_y": 0.5},
             font_size="18sp"
         )
@@ -2368,7 +2511,7 @@ class CategoryChip(NonBlockingCard):
             valign="middle",
             halign="left",
             size_hint_y=None,
-            height=20,
+            height=dp(20),
             pos_hint={"center_y": 0.5}
         )
         
@@ -2385,16 +2528,17 @@ class CategoryChip(NonBlockingCard):
         if self.active:
             self.md_bg_color = active_color
             self.line_color = active_color
-            self.icon_widget.text_color = (1, 1, 1, 1)
+            fg = (0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1)
+            self.icon_widget.text_color = fg
             self.icon_widget.theme_text_color = "Custom"
-            self.label_widget.text_color = (1, 1, 1, 1)
+            self.label_widget.text_color = fg
             self.label_widget.theme_text_color = "Custom"
         else:
-            self.md_bg_color = (0.18, 0.18, 0.2, 0.6) if is_dark else (0.9, 0.92, 0.94, 0.6)
-            self.line_color = (0.25, 0.25, 0.28, 0.4) if is_dark else (0.85, 0.87, 0.9, 0.4)
-            self.icon_widget.text_color = (0.75, 0.75, 0.8, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
+            self.md_bg_color = (0.18, 0.18, 0.2, 0.85) if is_dark else (0.9, 0.92, 0.94, 0.6)
+            self.line_color = (0.28, 0.28, 0.32, 0.6) if is_dark else (0.85, 0.87, 0.9, 0.4)
+            self.icon_widget.text_color = (0.82, 0.82, 0.88, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
             self.icon_widget.theme_text_color = "Custom"
-            self.label_widget.text_color = (0.75, 0.75, 0.8, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
+            self.label_widget.text_color = (0.82, 0.82, 0.88, 1.0) if is_dark else (0.35, 0.38, 0.42, 1.0)
             self.label_widget.theme_text_color = "Custom"
             
     def trigger_select(self):
@@ -2431,10 +2575,10 @@ class MobileMedicineCard(NonBlockingCard):
         image_url = med.get("image_url", "")
         
         # 1. Left side: MDRelativeLayout for image and rank medal badge overlay
-        img_layout = MDRelativeLayout(size_hint=(None, None), size=(80, 90), pos_hint={"center_y": 0.5})
+        img_layout = MDRelativeLayout(size_hint=(None, None), size=(dp(80), dp(90)), pos_hint={"center_y": 0.5})
         
         # Inner Image container
-        img_container = MDBoxLayout(size_hint=(1, 1), padding=4)
+        img_container = MDBoxLayout(size_hint=(1, 1), padding=dp(4))
         if image_url:
             img = UAAsyncImage(
                 source=image_url,
@@ -2460,8 +2604,8 @@ class MobileMedicineCard(NonBlockingCard):
             
             icon_card = MDCard(
                 size_hint=(None, None),
-                size=(68, 68),
-                radius=[20, 20, 20, 20],
+                size=(dp(68), dp(68)),
+                radius=[dp(20)] * 4,
                 md_bg_color=primary_bg,
                 line_color=primary_line,
                 line_width=1,
@@ -2485,18 +2629,18 @@ class MobileMedicineCard(NonBlockingCard):
         # Rank badge overlay
         if rank is not None:
             if rank == 1:
-                medal_color = (1.0, 0.8, 0.2, 1.0)  # Gold
+                medal_color = (0.95, 0.75, 0.15, 1.0)  # Gold
             elif rank == 2:
-                medal_color = (0.75, 0.75, 0.75, 1.0)  # Silver
+                medal_color = (0.72, 0.74, 0.78, 1.0)  # Silver
             elif rank == 3:
-                medal_color = (0.8, 0.5, 0.2, 1.0)  # Bronze
+                medal_color = (0.8, 0.5, 0.2, 1.0)     # Bronze
             else:
-                medal_color = (0.6, 0.65, 0.7, 1.0)  # Grey
+                medal_color = (0.45, 0.48, 0.55, 1.0)  # Steel
                 
             medal_badge = MDCard(
                 size_hint=(None, None),
-                size=(22, 22),
-                radius=[6, 6, 6, 6],
+                size=(dp(24), dp(24)),
+                radius=[dp(6)] * 4,
                 md_bg_color=medal_color,
                 elevation=1,
                 pos_hint={"x": 0, "top": 1}
@@ -2509,7 +2653,7 @@ class MobileMedicineCard(NonBlockingCard):
                 halign="center",
                 valign="middle",
                 theme_text_color="Custom",
-                text_color=(1, 1, 1, 1)
+                text_color=(0.08, 0.08, 0.1, 1) if rank <= 2 else (1, 1, 1, 1)
             ))
             img_layout.add_widget(medal_badge)
             
@@ -2560,36 +2704,24 @@ class MobileMedicineCard(NonBlockingCard):
         lbl_name.bind(width=update_text_size)
         text_layout.add_widget(lbl_name)
         
-        # Dynamic Rating Stars
+        # Sleek single-star rating row (lightweight for 60fps mobile scrolling)
         name_hash = sum(ord(c) for c in name)
-        rating = round(4.0 + (name_hash % 11) / 10.0, 1)  # Rating between 4.0 and 5.0
+        rating = round(4.0 + (name_hash % 11) / 10.0, 1)
         rating_count = (name_hash * 7) % 200 + 15
-        
-        stars_layout = MDBoxLayout(orientation='horizontal', size_hint=(None, None), size=(dp(145), dp(16)), spacing=2)
-        for i in range(1, 6):
-            if rating >= i:
-                icon_name = "star"
-                color = (1.0, 0.75, 0.1, 1.0)
-            elif rating >= i - 0.5:
-                icon_name = "star-half-full"
-                color = (1.0, 0.75, 0.1, 1.0)
-            else:
-                icon_name = "star-outline"
-                color = (0.7, 0.7, 0.7, 0.5)
-            stars_layout.add_widget(MDIcon(
-                icon=icon_name,
-                theme_text_color="Custom",
-                text_color=color,
-                font_size="12sp",
-                size_hint=(None, None),
-                size=(12, 12),
-                pos_hint={"center_y": 0.5}
-            ))
-            
         text_muted = (0.65, 0.65, 0.7, 1.0) if is_dark else (0.5, 0.55, 0.55, 1.0)
-        
+
+        stars_layout = MDBoxLayout(orientation='horizontal', size_hint=(None, None), size=(dp(145), dp(16)), spacing=dp(4))
+        stars_layout.add_widget(MDIcon(
+            icon="star",
+            theme_text_color="Custom",
+            text_color=(1.0, 0.75, 0.1, 1.0),
+            font_size="13sp",
+            size_hint=(None, None),
+            size=(dp(14), dp(14)),
+            pos_hint={"center_y": 0.5}
+        ))
         stars_layout.add_widget(MDLabel(
-            text=f"{rating} ({rating_count})",
+            text=f"{rating} ({rating_count} reviews)",
             font_style="Caption",
             font_size="10sp",
             theme_text_color="Custom",
@@ -2597,7 +2729,7 @@ class MobileMedicineCard(NonBlockingCard):
             valign="middle",
             halign="left",
             size_hint=(None, None),
-            size=(dp(70), dp(16))
+            size=(dp(110), dp(16))
         ))
         text_layout.add_widget(stars_layout)
         
@@ -2635,16 +2767,16 @@ class MobileMedicineCard(NonBlockingCard):
         )
         
         is_saved = name in MDApp.get_running_app().saved_items
-        bookmark_btn = Factory.SafeIconButton(
+        self.bookmark_btn = Factory.SafeIconButton(
             icon="bookmark" if is_saved else "bookmark-outline",
             icon_color=primary_color if is_saved else (0.6, 0.65, 0.7, 1.0),
             size_hint=(None, None),
-            size=(dp(28), dp(28)),
-            radius=[dp(6), dp(6), dp(6), dp(6)],
+            size=(dp(32), dp(32)),
+            radius=[dp(8)] * 4,
             pos_hint={"center_x": 0.5}
         )
-        bookmark_btn.bind(on_release=lambda x: self.trigger_wishlist(med))
-        right_layout.add_widget(bookmark_btn)
+        self.bookmark_btn.bind(on_release=lambda x: self.trigger_wishlist(med))
+        right_layout.add_widget(self.bookmark_btn)
         
         chevron = MDIcon(
             icon="chevron-right",
@@ -2653,10 +2785,16 @@ class MobileMedicineCard(NonBlockingCard):
             pos_hint={"center_x": 0.5},
             font_size="20sp",
             size_hint=(None, None),
-            size=(24, 24)
+            size=(dp(24), dp(24))
         )
         right_layout.add_widget(chevron)
         self.add_widget(right_layout)
+
+    def on_touch_down(self, touch):
+        # Isolate bookmark button taps so toggling wishlist does not also open Details
+        if hasattr(self, 'bookmark_btn') and self.bookmark_btn.collide_point(*touch.pos):
+            return self.bookmark_btn.on_touch_down(touch)
+        return super().on_touch_down(touch)
         
     def trigger_wishlist(self, med):
         MDApp.get_running_app().toggle_wishlist(med)
@@ -2667,10 +2805,11 @@ class ChatBubble(NonBlockingCard):
     def __init__(self, sender, text, **kwargs):
         super().__init__(**kwargs)
         self.orientation = 'vertical'
-        self.padding = 12
+        self.padding = dp(12)
+        self.spacing = dp(4)
         self.size_hint_y = None
-        self.size_hint_x = 0.8
-        self.radius = [12, 12, 12, 12]
+        self.size_hint_x = 0.85
+        self.radius = [dp(14)] * 4
         self.elevation = 0
         
         # Check active theme style
@@ -2707,11 +2846,17 @@ class ChatBubble(NonBlockingCard):
             font_style="Caption",
             bold=True
         ))
+        import re
+        from kivy.utils import escape_markup
+        safe_txt = escape_markup(str(text))
+        safe_txt = re.sub(r'^###\s*(.+)$', r'[b]\1[/b]', safe_txt, flags=re.MULTILINE)
+        safe_txt = re.sub(r'\*\*(.+?)\*\*', r'[b]\1[/b]', safe_txt)
         lbl = MDLabel(
-            text=text,
+            text=safe_txt,
             theme_text_color="Custom",
             text_color=text_color,
             font_style="Body2",
+            markup=True,
             size_hint_y=None
         )
         lbl.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
@@ -2728,11 +2873,13 @@ class PharmaGlobeApp(MDApp):
     wishlist_prev_tab = StringProperty("home")
     user_points = NumericProperty(1004)
     saved_items = ListProperty([])
+    unread_notifications = NumericProperty(0)
+    ranking_category = StringProperty("All")
 
     current_country = StringProperty("Global (All)")
     current_category = StringProperty("All")
     search_source = StringProperty("Local Database")
-    chat_persona = StringProperty("🩺 AI Health Consultant")
+    chat_persona = StringProperty("AI Health Consultant")
     gemini_key = StringProperty("")
     is_online = BooleanProperty(True)
     current_language = StringProperty("English")
@@ -2743,6 +2890,489 @@ class PharmaGlobeApp(MDApp):
     # Store chat history arrays in memory
     health_chat_history = ListProperty([])
     dev_chat_history = ListProperty([])
+
+    def _get_state_path(self):
+        try:
+            data_dir = self.user_data_dir
+            os.makedirs(data_dir, exist_ok=True)
+            return os.path.join(data_dir, "pharmaglobe_state.json")
+        except Exception:
+            return os.path.join(os.path.dirname(__file__), ".pharmaglobe_state.json")
+
+    def _load_user_data(self):
+        """Loads persisted points, wishlist, history, coupons, preferences, and notifications."""
+        default_notifications = [
+            {
+                "title": "Welcome to PharmaGlobe Black Clover Edition",
+                "body": "Scan barcodes, translate OTC labels into 9 languages, and compare equivalents across 8 countries.",
+                "time": "Just now",
+                "read": False
+            },
+            {
+                "title": "Daily Lucky Clover Roulette Ready",
+                "body": "You have 3 daily spins available on the Home tab to earn bonus reward points.",
+                "time": "Today",
+                "read": False
+            },
+            {
+                "title": "Offline OTC Database Loaded",
+                "body": f"{len(med.MEDICINE_DATABASE)} curated medicines across {len(med.get_countries())} countries are ready offline.",
+                "time": "Today",
+                "read": False
+            }
+        ]
+        self.scan_history = []
+        self.redeemed_coupons = []
+        self.notifications = default_notifications
+        self.roulette_date = str(date.today())
+        self.roulette_spins_today = 0
+        self.referral_claimed = False
+        self.registered_accounts = {}
+
+        path = self._get_state_path()
+        if not os.path.exists(path):
+            self.unread_notifications = sum(1 for n in self.notifications if not n.get("read"))
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.user_points = int(data.get("user_points", 1004))
+            self.saved_items = list(data.get("saved_items", ["Loxonin S (ロキソニンS)", "Pepto-Bismol"]))
+            self.scan_history = list(data.get("scan_history", []))
+            self.redeemed_coupons = list(data.get("redeemed_coupons", []))
+            loaded_notifs = data.get("notifications")
+            if isinstance(loaded_notifs, list) and loaded_notifs:
+                self.notifications = loaded_notifs
+            self.preferred_language = data.get("preferred_language", "English")
+            self.home_country = data.get("home_country", "USA")
+            self.destination_country = data.get("destination_country", "Global (All)")
+            if data.get("gemini_key") and not self.gemini_key:
+                self.gemini_key = data.get("gemini_key", "")
+            saved_date = data.get("roulette_date", str(date.today()))
+            if saved_date == str(date.today()):
+                self.roulette_date = saved_date
+                self.roulette_spins_today = int(data.get("roulette_spins_today", 0))
+            else:
+                self.roulette_date = str(date.today())
+                self.roulette_spins_today = 0
+            self.referral_claimed = bool(data.get("referral_claimed", False))
+            if isinstance(data.get("registered_accounts"), dict):
+                self.registered_accounts = data["registered_accounts"]
+        except Exception as e:
+            print(f"[Persistence] Could not load saved state: {e}")
+
+        self.unread_notifications = sum(1 for n in self.notifications if not n.get("read"))
+
+    def _save_user_data(self):
+        """Persists user state cleanly to JSON storage."""
+        try:
+            payload = {
+                "user_points": int(self.user_points),
+                "saved_items": list(self.saved_items),
+                "scan_history": self.scan_history[:50],
+                "redeemed_coupons": self.redeemed_coupons[:30],
+                "notifications": self.notifications[:30],
+                "preferred_language": self.preferred_language,
+                "home_country": self.home_country,
+                "destination_country": self.destination_country,
+                "gemini_key": self.gemini_key,
+                "roulette_date": self.roulette_date,
+                "roulette_spins_today": int(self.roulette_spins_today),
+                "referral_claimed": bool(self.referral_claimed),
+                "registered_accounts": self.registered_accounts
+            }
+            with open(self._get_state_path(), "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[Persistence] Could not save state: {e}")
+
+    def add_notification(self, title, body):
+        """Prepends a notification to the feed and updates unread badge."""
+        if not hasattr(self, "notifications"):
+            self.notifications = []
+        self.notifications.insert(0, {
+            "title": title,
+            "body": body,
+            "time": datetime.now().strftime("%H:%M"),
+            "read": False
+        })
+        self.notifications = self.notifications[:30]
+        self.unread_notifications = sum(1 for n in self.notifications if not n.get("read"))
+        self._save_user_data()
+
+    def open_notifications_dialog(self):
+        """Displays the interactive PharmaGlobe notification center and clears unread count."""
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        for n in getattr(self, "notifications", []):
+            n["read"] = True
+        self.unread_notifications = 0
+        self._save_user_data()
+
+        scroll = ResponsiveScrollView(size_hint_y=None, height=dp(280), do_scroll_x=False)
+        content_box = MDBoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None, padding=[dp(4), dp(4), dp(4), dp(4)])
+        content_box.bind(minimum_height=content_box.setter('height'))
+
+        notifs = getattr(self, "notifications", [])
+        if not notifs:
+            content_box.add_widget(MDLabel(
+                text="You are all caught up! No notifications yet.",
+                halign="center",
+                theme_text_color="Secondary",
+                size_hint_y=None,
+                height=dp(60)
+            ))
+        else:
+            for item in notifs[:15]:
+                ncard = NonBlockingCard(
+                    orientation='vertical',
+                    size_hint_y=None,
+                    padding=dp(10),
+                    spacing=dp(4),
+                    radius=[dp(10)] * 4,
+                    md_bg_color=(0.16, 0.16, 0.2, 1) if is_dark else (0.95, 0.96, 0.98, 1),
+                    line_color=(0.85, 0.65, 0.13, 0.35) if is_dark else (0.88, 0.9, 0.94, 1),
+                    line_width=1,
+                    elevation=0
+                )
+                ncard.bind(minimum_height=ncard.setter('height'))
+                title_lbl = MDLabel(
+                    text=f"{item.get('title', 'Update')}  ({item.get('time', '')})",
+                    font_style="Subtitle2",
+                    bold=True,
+                    theme_text_color="Custom",
+                    text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                    size_hint_y=None
+                )
+                title_lbl.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
+                title_lbl.bind(texture_size=lambda inst, sz: setattr(inst, 'height', sz[1]))
+                body_lbl = MDLabel(
+                    text=item.get("body", ""),
+                    font_style="Caption",
+                    theme_text_color="Custom",
+                    text_color=(0.9, 0.9, 0.94, 1) if is_dark else (0.2, 0.2, 0.25, 1),
+                    size_hint_y=None
+                )
+                body_lbl.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
+                body_lbl.bind(texture_size=lambda inst, sz: setattr(inst, 'height', sz[1]))
+                ncard.add_widget(title_lbl)
+                ncard.add_widget(body_lbl)
+                content_box.add_widget(ncard)
+
+        scroll.add_widget(content_box)
+        self.notif_dialog = MDDialog(
+            title="PharmaGlobe Notifications",
+            type="custom",
+            content_cls=scroll,
+            buttons=[
+                MDRaisedButton(
+                    text="Close",
+                    md_bg_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                    text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
+                    on_release=lambda x: self.notif_dialog.dismiss()
+                )
+            ]
+        )
+        self.notif_dialog.open()
+
+    def _record_history(self, med_item, source="Viewed"):
+        """Records a scanned or viewed product in persistent history."""
+        if not med_item or not med_item.get("name"):
+            return
+        name = med_item.get("name")
+        if not hasattr(self, "scan_history"):
+            self.scan_history = []
+        # Deduplicate and move to top
+        self.scan_history = [h for h in self.scan_history if h.get("name") != name]
+        self.scan_history.insert(0, {
+            "name": name,
+            "generic_name": med_item.get("generic_name", ""),
+            "country": med_item.get("country", "Global"),
+            "category": med_item.get("category", "General"),
+            "source": source,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M")
+        })
+        self.scan_history = self.scan_history[:50]
+        self._save_user_data()
+
+    def show_history_dialog(self):
+        """Displays recent scan and product view history with tap-to-open support."""
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        scroll = ResponsiveScrollView(size_hint_y=None, height=dp(280), do_scroll_x=False)
+        content_box = MDBoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None, padding=[dp(4), dp(4), dp(4), dp(4)])
+        content_box.bind(minimum_height=content_box.setter('height'))
+
+        history = getattr(self, "scan_history", [])
+        if not history:
+            content_box.add_widget(MDLabel(
+                text="No scan or view history yet.\nScan a barcode or tap any medicine to build your history.",
+                halign="center",
+                theme_text_color="Secondary",
+                size_hint_y=None,
+                height=dp(80)
+            ))
+        else:
+            def open_hist_item(item_name):
+                self.history_dialog.dismiss()
+                matches = med.search_local_medicines(item_name)
+                if matches:
+                    self.show_medication_details(matches[0])
+                else:
+                    self.show_dialog("History Item", f"{item_name} was resolved from an online lookup.")
+
+            for h in history[:20]:
+                hcard = NonBlockingCard(
+                    orientation='horizontal',
+                    size_hint_y=None,
+                    height=dp(58),
+                    padding=[dp(10), dp(6), dp(10), dp(6)],
+                    spacing=dp(8),
+                    radius=[dp(10)] * 4,
+                    md_bg_color=(0.16, 0.16, 0.2, 1) if is_dark else (0.95, 0.96, 0.98, 1),
+                    line_color=(0.25, 0.25, 0.3, 1) if is_dark else (0.88, 0.9, 0.94, 1),
+                    line_width=1,
+                    ripple_behavior=True,
+                    on_release=lambda x, nm=h["name"]: open_hist_item(nm)
+                )
+                info = MDBoxLayout(orientation='vertical', spacing=dp(2))
+                info.add_widget(MDLabel(
+                    text=h.get("name", "Unknown"),
+                    font_style="Subtitle2",
+                    bold=True,
+                    theme_text_color="Custom",
+                    text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                    shorten=True
+                ))
+                info.add_widget(MDLabel(
+                    text=f"{h.get('source', 'Viewed')} | {h.get('country', '')} | {h.get('timestamp', '')}",
+                    font_style="Caption",
+                    theme_text_color="Custom",
+                    text_color=(0.7, 0.72, 0.78, 1) if is_dark else (0.4, 0.45, 0.5, 1),
+                    shorten=True
+                ))
+                hcard.add_widget(info)
+                hcard.add_widget(MDIcon(
+                    icon="chevron-right",
+                    theme_text_color="Custom",
+                    text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                    size_hint_x=None,
+                    width=dp(24),
+                    pos_hint={"center_y": 0.5}
+                ))
+                content_box.add_widget(hcard)
+
+        scroll.add_widget(content_box)
+
+        def clear_hist(x):
+            self.scan_history = []
+            self._save_user_data()
+            self.history_dialog.dismiss()
+            self.show_dialog("History Cleared", "Your scan and view history has been cleared.")
+
+        buttons = [
+            MDRaisedButton(
+                text="Close",
+                md_bg_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
+                on_release=lambda x: self.history_dialog.dismiss()
+            )
+        ]
+        if history:
+            buttons.insert(0, MDRaisedButton(
+                text="Clear",
+                md_bg_color=(0.76, 0.12, 0.18, 1),
+                text_color=(1, 1, 1, 1),
+                on_release=clear_hist
+            ))
+
+        self.history_dialog = MDDialog(
+            title="Scan & View History",
+            type="custom",
+            content_cls=scroll,
+            buttons=buttons
+        )
+        self.history_dialog.open()
+
+    def show_settings_dialog(self):
+        """Interactive System Settings for Language, Travel Destination, Home Country, and API Key."""
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        layout = MDBoxLayout(
+            orientation='vertical',
+            spacing=dp(10),
+            padding=[dp(4), dp(8), dp(4), dp(8)],
+            size_hint_y=None,
+            height=dp(240)
+        )
+
+        lang_btn = MDRaisedButton(
+            text=f"Preferred Language: {self.preferred_language}",
+            md_bg_color=(0.18, 0.18, 0.22, 1) if is_dark else (0.9, 0.92, 0.94, 1),
+            text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+            size_hint_x=1
+        )
+        dest_btn = MDRaisedButton(
+            text=f"Travel Destination: {self.destination_country}",
+            md_bg_color=(0.18, 0.18, 0.22, 1) if is_dark else (0.9, 0.92, 0.94, 1),
+            text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+            size_hint_x=1
+        )
+        home_btn = MDRaisedButton(
+            text=f"Home Country (Compare): {self.home_country}",
+            md_bg_color=(0.18, 0.18, 0.22, 1) if is_dark else (0.9, 0.92, 0.94, 1),
+            text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+            size_hint_x=1
+        )
+        api_btn = MDRaisedButton(
+            text="Configure Gemini AI API Key" + (" (Active)" if self.gemini_key else " (Offline Mode)"),
+            md_bg_color=(0.76, 0.12, 0.18, 1),
+            text_color=(1, 1, 1, 1),
+            size_hint_x=1,
+            on_release=lambda x: (self.settings_dialog.dismiss(), self.show_key_dialog())
+        )
+
+        def open_lang_picker(btn):
+            langs = ["English", "Japanese", "Spanish", "French", "German", "Korean", "Hindi", "Nepali", "Chinese"]
+            items = [{
+                "viewclass": "OneLineListItem",
+                "text": l,
+                "on_release": lambda x=l: (
+                    setattr(self, "preferred_language", x),
+                    setattr(self, "current_language", x),
+                    setattr(btn, "text", f"Preferred Language: {x}"),
+                    self._save_user_data(),
+                    self._settings_menu.dismiss()
+                )
+            } for l in langs]
+            self._settings_menu = MDDropdownMenu(caller=btn, items=items, width_mult=4)
+            self._settings_menu.open()
+
+        def open_dest_picker(btn):
+            countries = ["Global (All)"] + med.get_countries()
+            items = [{
+                "viewclass": "OneLineListItem",
+                "text": c,
+                "on_release": lambda x=c: (
+                    setattr(self, "destination_country", x),
+                    setattr(self, "current_country", x),
+                    setattr(btn, "text", f"Travel Destination: {x}"),
+                    self.populate_location_chips(),
+                    self.render_directory(),
+                    self.execute_search(),
+                    self._save_user_data(),
+                    self._settings_menu.dismiss()
+                )
+            } for c in countries]
+            self._settings_menu = MDDropdownMenu(caller=btn, items=items, width_mult=4)
+            self._settings_menu.open()
+
+        def open_home_picker(btn):
+            countries = med.get_countries()
+            items = [{
+                "viewclass": "OneLineListItem",
+                "text": c,
+                "on_release": lambda x=c: (
+                    setattr(self, "home_country", x),
+                    setattr(btn, "text", f"Home Country (Compare): {x}"),
+                    self._save_user_data(),
+                    self._settings_menu.dismiss()
+                )
+            } for c in countries]
+            self._settings_menu = MDDropdownMenu(caller=btn, items=items, width_mult=4)
+            self._settings_menu.open()
+
+        lang_btn.bind(on_release=open_lang_picker)
+        dest_btn.bind(on_release=open_dest_picker)
+        home_btn.bind(on_release=open_home_picker)
+
+        status_text = "Online (Live FDA / Translate / AI Ready)" if self.is_online else "Offline Mode (Local OTC DB Active)"
+        status_lbl = MDLabel(
+            text=f"Status: {status_text}\nPharmaGlobe Mobile v1.0.0  |  Black Clover Edition",
+            font_style="Caption",
+            halign="center",
+            theme_text_color="Secondary",
+            size_hint_y=None,
+            height=dp(36)
+        )
+
+        layout.add_widget(lang_btn)
+        layout.add_widget(dest_btn)
+        layout.add_widget(home_btn)
+        layout.add_widget(api_btn)
+        layout.add_widget(status_lbl)
+
+        self.settings_dialog = MDDialog(
+            title="System Settings",
+            type="custom",
+            content_cls=layout,
+            buttons=[
+                MDRaisedButton(
+                    text="Done",
+                    md_bg_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                    text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
+                    on_release=lambda x: self.settings_dialog.dismiss()
+                )
+            ]
+        )
+        self.settings_dialog.open()
+
+    def show_invite_dialog(self):
+        """Interactive Referral & Invite Friends dialog with claimable bonus points."""
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        claimed = getattr(self, "referral_claimed", False)
+
+        box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(120))
+        box.add_widget(MDLabel(
+            text="Share your PharmaGlobe travel code with friends so they can translate OTC medicines abroad:",
+            halign="center",
+            font_style="Caption",
+            theme_text_color="Secondary"
+        ))
+        box.add_widget(MDLabel(
+            text="PG-CLOVER-500",
+            halign="center",
+            font_style="H5",
+            bold=True,
+            theme_text_color="Custom",
+            text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1)
+        ))
+        box.add_widget(MDLabel(
+            text="Referral welcome bonus already claimed!" if claimed else "Tap 'Claim Share Bonus' to collect +500 Points!",
+            halign="center",
+            font_style="Caption",
+            theme_text_color="Custom",
+            text_color=(0.7, 0.72, 0.78, 1) if is_dark else (0.3, 0.35, 0.4, 1)
+        ))
+
+        def claim_bonus(x):
+            if not getattr(self, "referral_claimed", False):
+                self.referral_claimed = True
+                self.user_points += 500
+                self.add_notification("Referral Bonus Claimed", "You earned +500 Points for sharing code PG-CLOVER-500!")
+                self._save_user_data()
+            self.invite_dialog.dismiss()
+
+        btns = [
+            MDRaisedButton(
+                text="Close",
+                md_bg_color=(0.22, 0.22, 0.26, 1) if is_dark else (0.9, 0.91, 0.94, 1),
+                text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                on_release=lambda x: self.invite_dialog.dismiss()
+            )
+        ]
+        if not claimed:
+            btns.append(MDRaisedButton(
+                text="Claim +500 P",
+                md_bg_color=(0.85, 0.65, 0.13, 1),
+                text_color=(0.08, 0.08, 0.1, 1),
+                on_release=claim_bonus
+            ))
+
+        self.invite_dialog = MDDialog(
+            title="Invite Friends & Earn Points",
+            type="custom",
+            content_cls=box,
+            buttons=btns
+        )
+        self.invite_dialog.open()
 
     def build(self):
         # Configure overall themes for Black Clover (Amber/Gold primary, Red accent, Dark style)
@@ -2768,8 +3398,9 @@ class PharmaGlobeApp(MDApp):
         # Populate initial wishlist items so the view feels premium immediately
         self.saved_items = ["Loxonin S (ロキソニンS)", "Pepto-Bismol"]
         
-        # Load environment API Key if configured
+        # Load environment API Key if configured, then restore persisted local user state
         self.gemini_key = ai_helper.get_env_api_key()
+        self._load_user_data()
         
         # Schedule network check
         Clock.schedule_once(lambda dt: self.check_connection(), 1)
@@ -2783,23 +3414,30 @@ class PharmaGlobeApp(MDApp):
         bc_kv = bc_kv.replace("md_bg_color: 1.0, 1.0, 1.0, 1.0", "md_bg_color: 0.13, 0.13, 0.15, 1.0")
         bc_kv = bc_kv.replace("md_bg_color: 1, 1, 1, 0.9", "md_bg_color: 0.13, 0.13, 0.15, 0.9")
         bc_kv = bc_kv.replace("md_bg_color: 0.94, 0.94, 0.96, 1", "md_bg_color: 0.18, 0.18, 0.2, 1")
+        bc_kv = bc_kv.replace("line_color: 0.9, 0.91, 0.94, 1", "line_color: 0.22, 0.22, 0.26, 1")
         
-        # Primary highlights: Coral -> golden Dawn gold
+        # Primary highlights: Coral -> Golden Dawn gold
         bc_kv = bc_kv.replace("md_bg_color: 1.0, 0.42, 0.36, 1.0", "md_bg_color: 0.85, 0.65, 0.13, 1.0")
         bc_kv = bc_kv.replace("md_bg_color: 1.0, 0.42, 0.36, 1", "md_bg_color: 0.85, 0.65, 0.13, 1")
         bc_kv = bc_kv.replace("text_color: 1.0, 0.42, 0.36, 1", "text_color: 0.85, 0.65, 0.13, 1")
         bc_kv = bc_kv.replace("text_color: 1.0, 0.42, 0.36, 1.0", "text_color: 0.85, 0.65, 0.13, 1.0")
+        bc_kv = bc_kv.replace("line_color_focus: 1.0, 0.42, 0.36, 1", "line_color_focus: 0.85, 0.65, 0.13, 1")
+        bc_kv = bc_kv.replace("line_color: 1.0, 0.42, 0.36, 0.2", "line_color: 0.85, 0.65, 0.13, 0.4")
+        bc_kv = bc_kv.replace("color: 1.0, 0.42, 0.36, 1", "color: 0.85, 0.65, 0.13, 1")
+        bc_kv = bc_kv.replace("rgba: 1.0, 0.42, 0.36, 0.05", "rgba: 0.85, 0.65, 0.13, 0.07")
+        bc_kv = bc_kv.replace("rgba: 0.0, 0.55, 1.0, 0.04", "rgba: 0.76, 0.12, 0.18, 0.07")
         bc_kv = bc_kv.replace("md_bg_color: 1.0, 0.42, 0.36, 0.1", "md_bg_color: 0.85, 0.65, 0.13, 0.15")
         
         # Dark text colors: Dark grey -> White/light grey
         bc_kv = bc_kv.replace("text_color: 0.1, 0.1, 0.12, 1", "text_color: 0.95, 0.95, 0.98, 1")
+        bc_kv = bc_kv.replace("icon_color: 0.1, 0.1, 0.12, 1", "icon_color: 0.95, 0.95, 0.98, 1")
         bc_kv = bc_kv.replace("text_color_focus: 0.1, 0.1, 0.12, 1", "text_color_focus: 0.95, 0.95, 0.98, 1")
         bc_kv = bc_kv.replace("text_color: 0.1, 0.1, 0.1, 1", "text_color: 0.95, 0.95, 0.98, 1")
         bc_kv = bc_kv.replace("text_color: 0.2, 0.2, 0.2, 1", "text_color: 0.9, 0.9, 0.92, 1")
         bc_kv = bc_kv.replace("text_color: 0.2, 0.2, 0.22, 1", "text_color: 0.9, 0.9, 0.92, 1")
         
         # Muted text colors: Medium grey -> Lighter grey
-        bc_kv = bc_kv.replace("text_color: 0.5, 0.55, 0.55, 1", "text_color: 0.65, 0.65, 0.7, 1")
+        bc_kv = bc_kv.replace("text_color: 0.5, 0.55, 0.55, 1", "text_color: 0.68, 0.7, 0.75, 1")
         bc_kv = bc_kv.replace("text_color: 0.3, 0.3, 0.35, 1", "text_color: 0.75, 0.75, 0.8, 1")
         bc_kv = bc_kv.replace("text_color: 0.4, 0.4, 0.45, 1", "text_color: 0.7, 0.7, 0.75, 1")
         
@@ -2816,13 +3454,9 @@ class PharmaGlobeApp(MDApp):
         self.populate_category_chips()
         self.populate_popular_searches()
         
-        # Build displays for all tabs
+        # Build displays for initial active views lazily (keeps startup fast and memory low)
         self.render_directory()
         self.render_chat_feed()
-        self.render_wishlist()
-        self.render_articles()
-        self.render_coupons()
-        self.render_rankings()
         
         # Start status LED animation
         Clock.schedule_interval(self.animate_status_led, 0.6)
@@ -2854,6 +3488,8 @@ class PharmaGlobeApp(MDApp):
             self.render_coupons()
         elif tab_name == "ranking":
             self.render_rankings()
+        elif tab_name == "search":
+            self.execute_search()
         elif tab_name == "home":
             self.render_directory()
 
@@ -2872,12 +3508,28 @@ class PharmaGlobeApp(MDApp):
         else:
             self.saved_items.append(med_name)
             self.show_dialog("Wishlist Updated", f"Saved '{med_name}' to your Wishlist.")
+        self._save_user_data()
             
         # Refresh current active containers to update UI states
         self.render_wishlist()
         self.render_directory()
         self.render_rankings()
         self.execute_search()
+        self._sync_details_bookmark_icon()
+
+    def toggle_current_med_wishlist(self):
+        if hasattr(self, "current_med") and self.current_med:
+            self.toggle_wishlist(self.current_med)
+
+    def _sync_details_bookmark_icon(self):
+        if not hasattr(self.root, "ids") or "details_toolbar" not in self.root.ids:
+            return
+        cur = getattr(self, "current_med", None)
+        is_saved = bool(cur and cur.get("name") in self.saved_items)
+        icon = "bookmark" if is_saved else "bookmark-outline"
+        self.root.ids.details_toolbar.right_action_items = [
+            [icon, lambda x: self.toggle_current_med_wishlist()]
+        ]
 
     def render_wishlist(self):
         if not hasattr(self.root, "ids") or "wishlist_grid" not in self.root.ids:
@@ -3013,16 +3665,78 @@ class PharmaGlobeApp(MDApp):
         ]
         
         is_dark = (self.theme_cls.theme_style == "Dark")
+        # Show already-redeemed vouchers at the top if any exist
+        redeemed = getattr(self, "redeemed_coupons", [])
+        if redeemed:
+            grid.add_widget(MDLabel(
+                text=f"My Redeemed Vouchers ({len(redeemed)})",
+                font_style="Subtitle1",
+                bold=True,
+                theme_text_color="Custom",
+                text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                size_hint_y=None,
+                height=dp(26)
+            ))
+            for v in redeemed[:5]:
+                vcard = NonBlockingCard(
+                    orientation='horizontal',
+                    size_hint_y=None,
+                    height=dp(62),
+                    radius=[dp(12)] * 4,
+                    padding=[dp(12), dp(8), dp(12), dp(8)],
+                    spacing=dp(10),
+                    md_bg_color=(0.16, 0.14, 0.11, 1) if is_dark else (0.98, 0.96, 0.92, 1),
+                    line_color=(0.85, 0.65, 0.13, 0.55) if is_dark else (0.9, 0.8, 0.6, 1),
+                    line_width=1,
+                    ripple_behavior=True,
+                    on_release=lambda x, item=v: self._show_voucher_barcode_dialog(item["name"], item["code"])
+                )
+                vinfo = MDBoxLayout(orientation='vertical', spacing=dp(2))
+                vinfo.add_widget(MDLabel(
+                    text=v.get("name", "Voucher"),
+                    font_style="Subtitle2",
+                    bold=True,
+                    theme_text_color="Custom",
+                    text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                    shorten=True
+                ))
+                vinfo.add_widget(MDLabel(
+                    text=f"Code: {v.get('code', '')}  |  Tap to display barcode",
+                    font_style="Caption",
+                    theme_text_color="Custom",
+                    text_color=(0.85, 0.65, 0.13, 1) if is_dark else (0.4, 0.4, 0.45, 1)
+                ))
+                vcard.add_widget(vinfo)
+                vcard.add_widget(MDIcon(
+                    icon="barcode",
+                    theme_text_color="Custom",
+                    text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1),
+                    size_hint_x=None,
+                    width=dp(26),
+                    pos_hint={"center_y": 0.5}
+                ))
+                grid.add_widget(vcard)
+
+            grid.add_widget(MDLabel(
+                text="Available Rewards",
+                font_style="Subtitle1",
+                bold=True,
+                theme_text_color="Custom",
+                text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                size_hint_y=None,
+                height=dp(26)
+            ))
+
         for cp in coupons:
             card = NonBlockingCard(
                 orientation='vertical',
                 size_hint_y=None,
-                height=dp(110),
-                radius=[12, 12, 12, 12],
+                height=dp(116),
+                radius=[dp(12)] * 4,
                 padding=dp(12),
                 spacing=dp(6),
                 md_bg_color=(0.13, 0.13, 0.15, 1) if is_dark else (1, 1, 1, 1),
-                line_color=(0.2, 0.2, 0.22, 1) if is_dark else (0.9, 0.91, 0.94, 1.0),
+                line_color=(0.22, 0.22, 0.26, 1) if is_dark else (0.9, 0.91, 0.94, 1.0),
                 line_width=1,
                 elevation=1
             )
@@ -3038,9 +3752,9 @@ class PharmaGlobeApp(MDApp):
             
             points_badge = MDCard(
                 size_hint=(None, None),
-                size=(dp(70), dp(20)),
+                size=(dp(70), dp(22)),
                 radius=[dp(8)],
-                md_bg_color=(0.76, 0.12, 0.18, 0.15) if is_dark else (0.93, 0.96, 1.0, 1),
+                md_bg_color=(0.76, 0.12, 0.18, 0.2) if is_dark else (0.93, 0.96, 1.0, 1),
                 pos_hint={"center_y": 0.5},
                 elevation=0
             )
@@ -3050,7 +3764,7 @@ class PharmaGlobeApp(MDApp):
                 bold=True,
                 halign="center",
                 theme_text_color="Custom",
-                text_color=(0.76, 0.12, 0.18, 1) if is_dark else (0.0, 0.55, 1.0, 1)
+                text_color=(0.95, 0.45, 0.5, 1) if is_dark else (0.0, 0.55, 1.0, 1)
             ))
             header.add_widget(points_badge)
             
@@ -3065,9 +3779,9 @@ class PharmaGlobeApp(MDApp):
             btn = MDRaisedButton(
                 text="Redeem Voucher",
                 md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
-                text_color=(1, 1, 1, 1),
+                text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
                 size_hint_y=None,
-                height=dp(28),
+                height=dp(30),
                 pos_hint={"right": 1},
                 on_release=lambda x, name=cp["name"], cost=cp["points"]: self.redeem_coupon(name, cost)
             )
@@ -3077,66 +3791,97 @@ class PharmaGlobeApp(MDApp):
             card.add_widget(btn)
             grid.add_widget(card)
 
+    def _show_voucher_barcode_dialog(self, name, barcode):
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(130))
+        box.add_widget(MDLabel(
+            text=f"{name}\nShow this barcode at the store cashier:",
+            halign="center",
+            font_style="Caption",
+            theme_text_color="Secondary"
+        ))
+        box.add_widget(MDLabel(
+            text=barcode,
+            halign="center",
+            font_style="H5",
+            bold=True,
+            theme_text_color="Custom",
+            text_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0)
+        ))
+        box.add_widget(MDLabel(
+            text="||||| | ||| |||| | || |||| | ||",
+            halign="center",
+            font_style="H4",
+            theme_text_color="Custom",
+            text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1)
+        ))
+        dialog = MDDialog(
+            title="Reward Voucher",
+            type="custom",
+            content_cls=box,
+            buttons=[MDRaisedButton(
+                text="Done",
+                md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
+                text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
+                on_release=lambda x: dialog.dismiss()
+            )]
+        )
+        dialog.open()
+
     def redeem_coupon(self, name, cost):
         if self.user_points >= cost:
             self.user_points -= cost
             
             import random
             barcode = f"PAYKE-{random.randint(1000, 9999)}-{random.randint(10, 99)}"
-            
-            is_dark = (self.theme_cls.theme_style == "Dark")
-            
-            box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(120))
-            box.add_widget(MDLabel(
-                text="Show this barcode at the store cashier to redeem your coupon:",
-                halign="center",
-                font_style="Caption",
-                theme_text_color="Secondary"
-            ))
-            box.add_widget(MDLabel(
-                text=barcode,
-                halign="center",
-                font_style="H5",
-                bold=True,
-                theme_text_color="Custom",
-                text_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0)
-            ))
-            box.add_widget(MDLabel(
-                text="||||| | ||| |||| | || |||| | ||",
-                halign="center",
-                font_style="H4",
-                theme_text_color="Custom",
-                text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1)
-            ))
-            
-            dialog = MDDialog(
-                title="Redeem Successful!",
-                type="custom",
-                content_cls=box,
-                buttons=[MDRaisedButton(
-                    text="Done",
-                    md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
-                    text_color=(1, 1, 1, 1),
-                    on_release=lambda x: dialog.dismiss()
-                )]
-            )
-            dialog.open()
+            if not hasattr(self, "redeemed_coupons"):
+                self.redeemed_coupons = []
+            self.redeemed_coupons.insert(0, {
+                "name": name,
+                "code": barcode,
+                "cost": cost,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M")
+            })
+            self.add_notification("Voucher Redeemed", f"Redeemed '{name}' ({barcode}) for {cost} Points.")
+            self._save_user_data()
+            self._show_voucher_barcode_dialog(name, barcode)
             self.render_coupons()
         else:
-            self.show_dialog("Insufficient Points", f"You need {cost} Points to redeem this voucher.\nSpin the Lucky Roulette or scan products to earn more points!")
+            self.show_dialog("Insufficient Points", f"You need {cost} Points to redeem this voucher.\nSpin the Lucky Clover Roulette or play mini-games to earn more points!")
 
     # ==================== LUCKY ROULETTE GAMING ====================
     def spin_roulette(self):
-        from kivymd.uix.label import MDLabel
-        box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(110))
+        today_str = str(date.today())
+        if getattr(self, "roulette_date", "") != today_str:
+            self.roulette_date = today_str
+            self.roulette_spins_today = 0
+
+        max_spins = 3
+        spins_used = getattr(self, "roulette_spins_today", 0)
+        if spins_used >= max_spins:
+            self.show_dialog(
+                "Daily Spin Limit Reached",
+                "You have used all 3 Lucky Clover Roulette spins for today!\nCome back tomorrow or earn more points by playing mini-games."
+            )
+            return
+
+        self.roulette_spins_today = spins_used + 1
+        remaining = max_spins - self.roulette_spins_today
+        self._save_user_data()
+
+        is_dark = (self.theme_cls.theme_style == "Dark")
+        gold = (0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0)
+        crimson = (0.95, 0.35, 0.4, 1.0) if is_dark else (0.0, 0.55, 1.0, 1.0)
+
+        box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(115))
         
         status_lbl = MDLabel(
-            text="Spinning the Lucky Wheel...",
+            text=f"Spinning the Grimoire Wheel... ({remaining} spins left today)",
             halign="center",
-            font_style="Subtitle1",
+            font_style="Subtitle2",
             bold=True,
             theme_text_color="Custom",
-            text_color=(1.0, 0.42, 0.36, 1.0)
+            text_color=gold
         )
         points_lbl = MDLabel(
             text="[b]P 0[/b]",
@@ -3144,13 +3889,13 @@ class PharmaGlobeApp(MDApp):
             font_style="H4",
             markup=True,
             theme_text_color="Custom",
-            text_color=(0.0, 0.55, 1.0, 1.0)
+            text_color=crimson
         )
         box.add_widget(status_lbl)
         box.add_widget(points_lbl)
         
         dialog = MDDialog(
-            title="Lucky Roulette",
+            title="Lucky Clover Roulette",
             type="custom",
             content_cls=box,
             buttons=[]
@@ -3169,13 +3914,15 @@ class PharmaGlobeApp(MDApp):
             else:
                 Clock.unschedule(animate_spin)
                 points_lbl.text = f"[b]P {reward}[/b]"
-                status_lbl.text = f"Congratulations! You won {reward} Points!"
+                status_lbl.text = f"You won {reward} Points! ({remaining} spins left today)"
                 self.user_points += reward
+                self.add_notification("Lucky Roulette Win", f"You won +{reward} Points on the Lucky Clover Roulette!")
+                self._save_user_data()
                 
                 dialog.buttons = [MDRaisedButton(
                     text="Claim Points",
-                    md_bg_color=(1.0, 0.42, 0.36, 1.0),
-                    text_color=(1, 1, 1, 1),
+                    md_bg_color=gold,
+                    text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
                     on_release=lambda x: dialog.dismiss()
                 )]
                 dialog.update_buttons()
@@ -3185,34 +3932,52 @@ class PharmaGlobeApp(MDApp):
         Clock.schedule_interval(animate_spin, 0.15)
 
     # ==================== SCAN RANKING GENERATOR ====================
+    def select_ranking_filter(self, cat_name):
+        self.ranking_category = cat_name
+        self.render_rankings()
+
     def render_rankings(self):
         if not hasattr(self.root, "ids") or "ranking_grid" not in self.root.ids:
             return
         grid = self.root.ids.ranking_grid
         grid.clear_widgets()
         
-        # Populate selector chips if empty
+        # Rebuild selector chips so active highlight always stays synced
         chips_container = self.root.ids.ranking_chips_container
-        if len(chips_container.children) == 0:
-            ranking_categories = ["All", "Hot items", "Regular items", "Beauty & Body"]
-            for rcat in ranking_categories:
-                is_active = (rcat == "All")
-                chip = CountryChip(
-                    text=rcat,
-                    active=is_active,
-                    on_select=lambda val: self.show_dialog("Filter", f"Filtered rankings by: {val}")
-                )
-                chips_container.add_widget(chip)
-                
-        # Curate top 5 products from database
-        results = [
-            med.search_local_medicines("Loxonin")[0],
-            med.search_local_medicines("Pabron Gold")[0],
-            med.search_local_medicines("Ohta's Isan")[0],
-            med.search_local_medicines("EVE Quick")[0],
-            med.search_local_medicines("Allegra FX")[0]
-        ]
-        
+        chips_container.clear_widgets()
+        ranking_categories = ["All", "Pain Reliever", "Cold & Flu", "Digestive Health", "Allergy", "First Aid", "Supplements"]
+        for rcat in ranking_categories:
+            is_active = (rcat == self.ranking_category)
+            chip = CountryChip(
+                text=rcat,
+                active=is_active,
+                on_select=lambda val, c=rcat: self.select_ranking_filter(c)
+            )
+            chips_container.add_widget(chip)
+
+        # Rank medicines dynamically by category (popular curated top items first)
+        if self.ranking_category == "All":
+            featured_queries = ["Loxonin", "Pabron Gold", "Ohta's Isan", "EVE Quick", "Allegra FX", "Tylenol Extra Strength", "Bufferin A", "Doliprane"]
+            results = []
+            seen = set()
+            for q in featured_queries:
+                matches = med.search_local_medicines(q)
+                if matches and matches[0]["name"] not in seen:
+                    results.append(matches[0])
+                    seen.add(matches[0]["name"])
+        else:
+            results = med.get_medicines_by_filters(category=self.ranking_category)[:10]
+
+        if not results:
+            grid.add_widget(MDLabel(
+                text=f"No ranked products found in {self.ranking_category}.",
+                halign="center",
+                theme_text_color="Secondary",
+                size_hint_y=None,
+                height=dp(80)
+            ))
+            return
+
         for idx, item in enumerate(results, start=1):
             grid.add_widget(MobileMedicineCard(item, rank=idx))
 
@@ -3287,7 +4052,7 @@ class PharmaGlobeApp(MDApp):
         layout.add_widget(info_label)
         
         self.social_auth_dialog = MDDialog(
-            title=f"🔒 {provider} Secure Authorization",
+            title=f"{provider} Secure Authorization",
             type="custom",
             content_cls=layout,
             buttons=[
@@ -3363,18 +4128,20 @@ class PharmaGlobeApp(MDApp):
         layout.add_widget(self.google_info_label)
         
         self.login_cred_dialog = MDDialog(
-            title=f"🔑 {provider} Login & Register",
+            title=f"{provider} Login & Register",
             type="custom",
             content_cls=layout,
             buttons=[
                 MDRaisedButton(
                     text="Login",
-                    md_bg_color=(1.0, 0.42, 0.36, 1),
+                    md_bg_color=(0.85, 0.65, 0.13, 1),
+                    text_color=(0.08, 0.08, 0.1, 1),
                     on_release=lambda x: self.process_social_sign_in()
                 ),
                 MDRaisedButton(
                     text="Create Account",
-                    md_bg_color=(0.0, 0.55, 1.0, 1),
+                    md_bg_color=(0.76, 0.12, 0.18, 1),
+                    text_color=(1, 1, 1, 1),
                     on_release=lambda x: self.process_social_register()
                 ),
                 MDRaisedButton(
@@ -3511,6 +4278,7 @@ class PharmaGlobeApp(MDApp):
             "height": height if height else "Not Specified",
             "weight": weight if weight else "Not Specified"
         }
+        self._save_user_data()
         
         # Log all credentials to the terminal in real time
         print("\n" + "="*60, flush=True)
@@ -3585,13 +4353,15 @@ class PharmaGlobeApp(MDApp):
         layout.add_widget(self.otp_input)
         
         self.otp_dialog = MDDialog(
-            title="💬 Enter OTP Code",
+            title="Enter OTP Code",
             text=f"A simulated verification code has been sent to {value}. Please check your terminal logs for the OTP.",
             type="custom",
             content_cls=layout,
             buttons=[
                 MDRaisedButton(
                     text="Verify & Login",
+                    md_bg_color=(0.85, 0.65, 0.13, 1),
+                    text_color=(0.08, 0.08, 0.1, 1),
                     on_release=lambda x: self.verify_login_otp()
                 ),
                 MDRaisedButton(
@@ -3639,6 +4409,7 @@ class PharmaGlobeApp(MDApp):
             self.destination_country = selected_dest
             self.current_country = selected_dest
             self.preferred_language = selected_language
+            self._save_user_data()
             
             # Synchronize Directory location chips and render medicines
             self.populate_location_chips()
@@ -3647,31 +4418,30 @@ class PharmaGlobeApp(MDApp):
             self.root.transition.direction = "up"
             self.root.current = "main_screen"
             
-        Clock.schedule_once(complete_login, 1.2)
+        Clock.schedule_once(complete_login, 0.6)
 
     # ==================== GAME CONTROLLERS ====================
     def play_game(self):
         """Opens a game selection popup letting the user choose between Tic-Tac-Toe and Memory Match."""
-        # Create game selection buttons
         layout = MDBoxLayout(
             orientation='vertical',
             spacing=dp(12),
             padding=[dp(10), dp(10), dp(10), dp(10)],
             size_hint_y=None,
-            height=dp(110)
+            height=dp(115)
         )
         
         btn_ttt = MDRaisedButton(
-            text="🎮 Doctor's Tic-Tac-Toe",
-            md_bg_color=(1.0, 0.42, 0.36, 1),
-            text_color=(1, 1, 1, 1),
+            text="Doctor's Tic-Tac-Toe (+50 P)",
+            md_bg_color=(0.85, 0.65, 0.13, 1),
+            text_color=(0.08, 0.08, 0.1, 1),
             bold=True,
             size_hint_x=1,
             on_release=lambda x: self.start_tic_tac_toe()
         )
         btn_mem = MDRaisedButton(
-            text="🧠 Doctor's Memory Match",
-            md_bg_color=(0.0, 0.55, 1.0, 1),
+            text="Medical Memory Match (+50 P)",
+            md_bg_color=(0.76, 0.12, 0.18, 1),
             text_color=(1, 1, 1, 1),
             bold=True,
             size_hint_x=1,
@@ -3682,7 +4452,7 @@ class PharmaGlobeApp(MDApp):
         layout.add_widget(btn_mem)
         
         self.game_selection_dialog = MDDialog(
-            title="🎮 Choose a Game to Play",
+            title="Choose a Mini-Game",
             type="custom",
             content_cls=layout,
             buttons=[
@@ -3702,20 +4472,20 @@ class PharmaGlobeApp(MDApp):
         from kivy.uix.gridlayout import GridLayout
         from kivy.uix.button import Button
         
-        # Initialize board state
         self.game_board = [""] * 9
         self.game_buttons = []
         self.game_dialog = None
         
-        # Create a grid for the board buttons
-        grid = GridLayout(cols=3, spacing=dp(5), size_hint_y=None, height=dp(180))
+        grid = GridLayout(cols=3, spacing=dp(6), size_hint_y=None, height=dp(186))
         
         for i in range(9):
             btn = Button(
                 text="",
-                font_size="24sp",
-                background_color=(0.95, 0.95, 0.95, 1),
-                color=(0.1, 0.1, 0.1, 1),
+                font_size="26sp",
+                bold=True,
+                background_normal="",
+                background_color=(0.18, 0.18, 0.22, 1),
+                color=(0.95, 0.95, 0.98, 1),
                 on_release=lambda x, idx=i: self.make_game_move(idx)
             )
             self.game_buttons.append(btn)
@@ -3734,22 +4504,26 @@ class PharmaGlobeApp(MDApp):
             spacing=dp(10),
             padding=[dp(10), dp(10), dp(10), dp(10)],
             size_hint_y=None,
-            height=dp(230)
+            height=dp(236)
         )
         layout.add_widget(self.game_status_label)
         layout.add_widget(grid)
         
         self.game_dialog = MDDialog(
-            title="🎮 Doctor's Tic-Tac-Toe",
+            title="Doctor's Tic-Tac-Toe",
             type="custom",
             content_cls=layout,
             buttons=[
                 MDRaisedButton(
                     text="Reset Game",
+                    md_bg_color=(0.76, 0.12, 0.18, 1),
+                    text_color=(1, 1, 1, 1),
                     on_release=lambda x: self.reset_game()
                 ),
                 MDRaisedButton(
                     text="Close",
+                    md_bg_color=(0.85, 0.65, 0.13, 1),
+                    text_color=(0.08, 0.08, 0.1, 1),
                     on_release=lambda x: self.game_dialog.dismiss()
                 )
             ]
@@ -3757,39 +4531,52 @@ class PharmaGlobeApp(MDApp):
         self.game_dialog.open()
 
     def start_memory_match(self):
-        """Launches a Memory Match game popup."""
+        """Launches a vector-icon Medical Memory Match game popup (no tofu emojis!)."""
         if hasattr(self, 'game_selection_dialog') and self.game_selection_dialog:
             self.game_selection_dialog.dismiss()
             
         from kivy.uix.gridlayout import GridLayout
-        from kivy.uix.button import Button
         import random
         
-        # Game state for memory match
-        # 8 pairs of symbols = 16 cards
-        symbols = ["🩺", "💊", "🩹", "💉", "🏥", "🧬", "🧪", "🌡️"] * 2
-        random.shuffle(symbols)
+        # 8 pairs of KivyMD Material vector icon names = 16 cards
+        icon_pairs = [
+            "stethoscope", "pill", "bandage", "needle",
+            "hospital-box", "dna", "flask", "thermometer"
+        ] * 2
+        random.shuffle(icon_pairs)
         
-        self.memory_board = symbols
+        self.memory_board = icon_pairs
         self.memory_revealed = [False] * 16
         self.memory_selected = []
-        self.memory_buttons = []
+        self.memory_cards = []
+        self.memory_icons = []
         self.memory_dialog = None
-        self.memory_busy = False # To prevent clicking during mismatch flip delay
+        self.memory_busy = False
         
-        # Create a grid for the memory board (4x4)
-        grid = GridLayout(cols=4, spacing=dp(6), size_hint_y=None, height=dp(240))
+        grid = GridLayout(cols=4, spacing=dp(6), size_hint_y=None, height=dp(244))
         
         for i in range(16):
-            btn = Button(
-                text="?",
-                font_size="24sp",
-                background_color=(0.9, 0.9, 0.9, 1),
-                color=(0.3, 0.3, 0.3, 1),
+            card = MDCard(
+                radius=[dp(10)] * 4,
+                md_bg_color=(0.18, 0.18, 0.22, 1),
+                line_color=(0.3, 0.3, 0.36, 1),
+                line_width=1,
+                elevation=0,
+                ripple_behavior=True,
                 on_release=lambda x, idx=i: self.make_memory_move(idx)
             )
-            self.memory_buttons.append(btn)
-            grid.add_widget(btn)
+            ico = MDIcon(
+                icon="help",
+                theme_text_color="Custom",
+                text_color=(0.65, 0.68, 0.75, 1),
+                font_size="24sp",
+                halign="center",
+                pos_hint={"center_x": 0.5, "center_y": 0.5}
+            )
+            card.add_widget(ico)
+            self.memory_cards.append(card)
+            self.memory_icons.append(ico)
+            grid.add_widget(card)
             
         self.memory_status_label = MDLabel(
             text="Tap cards to find the matching medical pairs!",
@@ -3802,24 +4589,28 @@ class PharmaGlobeApp(MDApp):
         layout = MDBoxLayout(
             orientation='vertical',
             spacing=dp(10),
-            padding=[dp(10), dp(10), dp(10), dp(10)],
+            padding=[dp(8), dp(10), dp(8), dp(10)],
             size_hint_y=None,
-            height=dp(290)
+            height=dp(294)
         )
         layout.add_widget(self.memory_status_label)
         layout.add_widget(grid)
         
         self.memory_dialog = MDDialog(
-            title="🧠 Doctor's Memory Match",
+            title="Medical Memory Match",
             type="custom",
             content_cls=layout,
             buttons=[
                 MDRaisedButton(
                     text="Reset Game",
+                    md_bg_color=(0.76, 0.12, 0.18, 1),
+                    text_color=(1, 1, 1, 1),
                     on_release=lambda x: self.reset_memory_game()
                 ),
                 MDRaisedButton(
                     text="Close",
+                    md_bg_color=(0.85, 0.65, 0.13, 1),
+                    text_color=(0.08, 0.08, 0.1, 1),
                     on_release=lambda x: self.memory_dialog.dismiss()
                 )
             ]
@@ -3830,49 +4621,46 @@ class PharmaGlobeApp(MDApp):
         if self.memory_busy or self.memory_revealed[idx] or idx in self.memory_selected:
             return
             
-        # Reveal card
-        self.memory_buttons[idx].text = self.memory_board[idx]
-        self.memory_buttons[idx].background_color = (1.0, 0.9, 0.9, 1) # Highlight revealed
-        self.memory_buttons[idx].color = (1.0, 0.42, 0.36, 1)
+        # Reveal vector icon card in Black Clover Gold highlight
+        self.memory_icons[idx].icon = self.memory_board[idx]
+        self.memory_icons[idx].text_color = (0.85, 0.65, 0.13, 1)
+        self.memory_cards[idx].md_bg_color = (0.24, 0.2, 0.12, 1)
+        self.memory_cards[idx].line_color = (0.85, 0.65, 0.13, 0.8)
         self.memory_selected.append(idx)
         
         if len(self.memory_selected) == 2:
             self.memory_busy = True
             idx1, idx2 = self.memory_selected
             if self.memory_board[idx1] == self.memory_board[idx2]:
-                # Match found!
                 self.memory_revealed[idx1] = True
                 self.memory_revealed[idx2] = True
                 
-                # Keep them highlighted green
-                self.memory_buttons[idx1].background_color = (0.9, 1.0, 0.9, 1)
-                self.memory_buttons[idx1].color = (0.1, 0.7, 0.1, 1)
-                self.memory_buttons[idx2].background_color = (0.9, 1.0, 0.9, 1)
-                self.memory_buttons[idx2].color = (0.1, 0.7, 0.1, 1)
+                # Matched green-emerald glow
+                for m_i in (idx1, idx2):
+                    self.memory_cards[m_i].md_bg_color = (0.12, 0.24, 0.16, 1)
+                    self.memory_cards[m_i].line_color = (0.25, 0.78, 0.42, 0.9)
+                    self.memory_icons[m_i].text_color = (0.35, 0.9, 0.52, 1)
                 
                 self.memory_selected = []
                 self.memory_busy = False
                 
-                # Check for win
                 if all(self.memory_revealed):
-                    self.memory_status_label.text = "🎉 You matched all cards! +50 Health Points!"
+                    self.memory_status_label.text = "You matched all cards! +50 Health Points!"
                     self.user_points += 50
+                    self.add_notification("Mini-Game Victory", "You completed Medical Memory Match and earned +50 Points!")
+                    self._save_user_data()
                 else:
-                    self.memory_status_label.text = "Nice! You found a match!"
+                    self.memory_status_label.text = "Nice! You found a matching pair!"
             else:
-                # No match
                 self.memory_status_label.text = "Not a match! Try again..."
-                # Flip back after 0.8 seconds
-                Clock.schedule_once(lambda dt: self.flip_back_cards(idx1, idx2), 0.8)
+                Clock.schedule_once(lambda dt: self.flip_back_cards(idx1, idx2), 0.75)
 
     def flip_back_cards(self, idx1, idx2):
-        self.memory_buttons[idx1].text = "?"
-        self.memory_buttons[idx1].background_color = (0.9, 0.9, 0.9, 1)
-        self.memory_buttons[idx1].color = (0.3, 0.3, 0.3, 1)
-        
-        self.memory_buttons[idx2].text = "?"
-        self.memory_buttons[idx2].background_color = (0.9, 0.9, 0.9, 1)
-        self.memory_buttons[idx2].color = (0.3, 0.3, 0.3, 1)
+        for f_i in (idx1, idx2):
+            self.memory_icons[f_i].icon = "help"
+            self.memory_icons[f_i].text_color = (0.65, 0.68, 0.75, 1)
+            self.memory_cards[f_i].md_bg_color = (0.18, 0.18, 0.22, 1)
+            self.memory_cards[f_i].line_color = (0.3, 0.3, 0.36, 1)
         
         self.memory_selected = []
         self.memory_busy = False
@@ -3880,17 +4668,21 @@ class PharmaGlobeApp(MDApp):
 
     def reset_memory_game(self):
         import random
-        symbols = ["🩺", "💊", "🩹", "💉", "🏥", "🧬", "🧪", "🌡️"] * 2
-        random.shuffle(symbols)
-        self.memory_board = symbols
+        icon_pairs = [
+            "stethoscope", "pill", "bandage", "needle",
+            "hospital-box", "dna", "flask", "thermometer"
+        ] * 2
+        random.shuffle(icon_pairs)
+        self.memory_board = icon_pairs
         self.memory_revealed = [False] * 16
         self.memory_selected = []
         self.memory_busy = False
         
-        for btn in self.memory_buttons:
-            btn.text = "?"
-            btn.background_color = (0.9, 0.9, 0.9, 1)
-            btn.color = (0.3, 0.3, 0.3, 1)
+        for card, ico in zip(self.memory_cards, self.memory_icons):
+            ico.icon = "help"
+            ico.text_color = (0.65, 0.68, 0.75, 1)
+            card.md_bg_color = (0.18, 0.18, 0.22, 1)
+            card.line_color = (0.3, 0.3, 0.36, 1)
             
         self.memory_status_label.text = "Tap cards to find the matching medical pairs!"
 
@@ -3898,25 +4690,25 @@ class PharmaGlobeApp(MDApp):
         if self.game_board[idx] != "" or self.check_game_winner():
             return
             
-        # User move
+        # User move (Black Clover Gold)
         self.game_board[idx] = "X"
         self.game_buttons[idx].text = "X"
-        self.game_buttons[idx].color = (1.0, 0.42, 0.36, 1) # Red accent for user
-        self.game_buttons[idx].background_color = (1.0, 0.9, 0.9, 1)
+        self.game_buttons[idx].color = (0.85, 0.65, 0.13, 1)
+        self.game_buttons[idx].background_color = (0.24, 0.2, 0.12, 1)
         
-        # Check if user won
         winner = self.check_game_winner()
         if winner == "X":
-            self.game_status_label.text = "🎉 You won! +50 Health Points added!"
+            self.game_status_label.text = "You won! +50 Health Points added!"
             self.user_points += 50
+            self.add_notification("Mini-Game Victory", "You beat the AI Doctor in Tic-Tac-Toe (+50 Points)!")
+            self._save_user_data()
             return
         elif "" not in self.game_board:
-            self.game_status_label.text = "🤝 It's a draw!"
+            self.game_status_label.text = "It's a draw! Try again!"
             return
             
-        # AI move (simple random empty spot)
         self.game_status_label.text = "Doctor is thinking..."
-        Clock.schedule_once(lambda dt: self.make_ai_move(), 0.5)
+        Clock.schedule_once(lambda dt: self.make_ai_move(), 0.45)
 
     def make_ai_move(self):
         if "" not in self.game_board or self.check_game_winner():
@@ -3928,22 +4720,22 @@ class PharmaGlobeApp(MDApp):
             ai_idx = random.choice(empty_indices)
             self.game_board[ai_idx] = "O"
             self.game_buttons[ai_idx].text = "O"
-            self.game_buttons[ai_idx].color = (0, 0.55, 1.0, 1) # Blue accent for doctor
-            self.game_buttons[ai_idx].background_color = (0.9, 0.95, 1.0, 1)
+            self.game_buttons[ai_idx].color = (0.95, 0.32, 0.38, 1) # Crimson accent
+            self.game_buttons[ai_idx].background_color = (0.24, 0.12, 0.14, 1)
             
             winner = self.check_game_winner()
             if winner == "O":
-                self.game_status_label.text = "🤖 Doctor won! Try again!"
+                self.game_status_label.text = "Doctor won! Tap Reset to play again."
             elif "" not in self.game_board:
-                self.game_status_label.text = "🤝 It's a draw!"
+                self.game_status_label.text = "It's a draw! Try again!"
             else:
                 self.game_status_label.text = "Your turn (X)."
 
     def check_game_winner(self):
         win_coords = [
-            (0, 1, 2), (3, 4, 5), (6, 7, 8), # rows
-            (0, 3, 6), (1, 4, 7), (2, 5, 8), # cols
-            (0, 4, 8), (2, 4, 6)             # diagonals
+            (0, 1, 2), (3, 4, 5), (6, 7, 8),
+            (0, 3, 6), (1, 4, 7), (2, 5, 8),
+            (0, 4, 8), (2, 4, 6)
         ]
         for c1, c2, c3 in win_coords:
             if self.game_board[c1] != "" and self.game_board[c1] == self.game_board[c2] == self.game_board[c3]:
@@ -3954,7 +4746,7 @@ class PharmaGlobeApp(MDApp):
         self.game_board = [""] * 9
         for btn in self.game_buttons:
             btn.text = ""
-            btn.background_color = (0.95, 0.95, 0.95, 1)
+            btn.background_color = (0.18, 0.18, 0.22, 1)
         self.game_status_label.text = "Your turn (X). Play against the AI Doctor!"
 
     def handle_logout(self):
@@ -3983,8 +4775,9 @@ class PharmaGlobeApp(MDApp):
 
     def set_detail_comparison_country(self, country_name, button, med):
         self.home_country = country_name
+        self._save_user_data()
         if hasattr(button, 'text'):
-            button.text = f"{country_name} ▾"
+            button.text = f"{country_name}  >"
         self.detail_comp_menu.dismiss()
         self._show_details_dialog(med)
 
@@ -4068,6 +4861,7 @@ class PharmaGlobeApp(MDApp):
         self.populate_location_chips()
         self.populate_category_chips()
         self.render_directory()
+        self.execute_search()
 
     def populate_category_chips(self):
         if not hasattr(self.root, 'ids') or 'category_chips_container' not in self.root.ids:
@@ -4080,7 +4874,9 @@ class PharmaGlobeApp(MDApp):
             ("Pain Reliever", "pill"),
             ("Cold & Flu", "thermometer"),
             ("Digestive Health", "bottle-tonic-plus"),
-            ("Allergy", "flower")
+            ("Allergy", "flower"),
+            ("First Aid", "bandage"),
+            ("Supplements", "leaf")
         ]
         
         for name, icon in categories:
@@ -4097,6 +4893,7 @@ class PharmaGlobeApp(MDApp):
         self.current_category = category_name
         self.populate_category_chips()
         self.render_directory()
+        self.execute_search()
 
     def populate_popular_searches(self):
         if not hasattr(self.root, 'ids') or 'popular_search_chips' not in self.root.ids:
@@ -4111,7 +4908,7 @@ class PharmaGlobeApp(MDApp):
                 active=False,
                 on_select=lambda val: self.trigger_popular_search(val)
             )
-            chip.size = (95, 34)
+            chip.size = (dp(96), dp(34))
             container.add_widget(chip)
             
     def trigger_popular_search(self, term):
@@ -4165,8 +4962,34 @@ class PharmaGlobeApp(MDApp):
             ))
             return
             
-        for item in meds:
+        # Cap Home feed to 15 cards for silky 60fps scrolling, with quick jump to full catalog
+        display_limit = 15
+        for item in meds[:display_limit]:
             grid.add_widget(MobileMedicineCard(item))
+
+        if len(meds) > display_limit:
+            is_dark = (self.theme_cls.theme_style == "Dark")
+            more_card = NonBlockingCard(
+                size_hint_y=None,
+                height=dp(48),
+                radius=[dp(14)] * 4,
+                md_bg_color=(0.16, 0.14, 0.11, 1) if is_dark else (1, 1, 1, 1),
+                line_color=(0.85, 0.65, 0.13, 0.55) if is_dark else (1.0, 0.42, 0.36, 0.5),
+                line_width=1,
+                elevation=0,
+                ripple_behavior=True,
+                on_release=lambda x: self.switch_tab("search")
+            )
+            more_card.add_widget(MDLabel(
+                text=f"Browse All {len(meds)} Medicines in Search  >",
+                halign="center",
+                valign="middle",
+                bold=True,
+                font_style="Subtitle2",
+                theme_text_color="Custom",
+                text_color=(0.85, 0.65, 0.13, 1) if is_dark else (1.0, 0.42, 0.36, 1)
+            ))
+            grid.add_widget(more_card)
 
     def open_country_menu(self, button):
         """Builds and opens the dropdown selector for countries."""
@@ -4224,18 +5047,57 @@ class PharmaGlobeApp(MDApp):
         self.root.ids.search_source_btn.text = self.search_source
 
     def execute_search(self):
+        if not hasattr(self.root, "ids") or "search_grid" not in self.root.ids:
+            return
         query = self.root.ids.search_field.text.strip()
         grid = self.root.ids.search_grid
         grid.clear_widgets()
-        
-        if not query:
-            return
+
+        country = None if self.current_country == "Global (All)" else self.current_country
+        category = None if self.current_category == "All" else self.current_category
             
         if self.search_source == "Local Database":
-            results = med.search_local_medicines(query)
-            for m in results:
+            if query:
+                results = med.search_local_medicines(query)
+                if country:
+                    results = [m for m in results if m.get("country") == country]
+                if category:
+                    results = [m for m in results if m.get("category") == category]
+            else:
+                results = med.get_medicines_by_filters(country=country, category=category)
+
+            if not results:
+                grid.add_widget(MDLabel(
+                    text="No matching medicines in Local Database.\nTry adjusting filters or switching Source to OpenFDA / Global Online.",
+                    halign="center",
+                    theme_text_color="Secondary",
+                    size_hint_y=None,
+                    height=dp(90)
+                ))
+                return
+            limit = len(results) if query else 20
+            for m in results[:limit]:
                 grid.add_widget(MobileMedicineCard(m))
+            if not query and len(results) > limit:
+                is_dark = (self.theme_cls.theme_style == "Dark")
+                show_all_btn = MDRaisedButton(
+                    text=f"Show All {len(results)} Medicines",
+                    md_bg_color=(0.18, 0.18, 0.22, 1) if is_dark else (0.9, 0.92, 0.94, 1),
+                    text_color=(0.85, 0.65, 0.13, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                    size_hint_x=1,
+                    on_release=lambda x, rem=results[limit:]: self._append_remaining_search_results(x, rem)
+                )
+                grid.add_widget(show_all_btn)
         elif self.search_source == "OpenFDA Directory":
+            if not query:
+                grid.add_widget(MDLabel(
+                    text="Enter a drug name or active ingredient to query live OpenFDA.",
+                    halign="center",
+                    theme_text_color="Secondary",
+                    size_hint_y=None,
+                    height=dp(80)
+                ))
+                return
             if not self.is_online:
                 dialog = MDDialog(
                     title="Offline",
@@ -4244,10 +5106,24 @@ class PharmaGlobeApp(MDApp):
                 )
                 dialog.open()
                 return
-                
-            # Perform API search in a background thread to prevent UI locking
+            grid.add_widget(MDLabel(
+                text=f"Searching OpenFDA for '{query}'...",
+                halign="center",
+                theme_text_color="Secondary",
+                size_hint_y=None,
+                height=dp(80)
+            ))
             threading.Thread(target=self._run_fda_search_thread, args=(query,), daemon=True).start()
         elif self.search_source == "Global Online Search":
+            if not query:
+                grid.add_widget(MDLabel(
+                    text="Enter a product or ingredient name to search global online databases.",
+                    halign="center",
+                    theme_text_color="Secondary",
+                    size_hint_y=None,
+                    height=dp(80)
+                ))
+                return
             if not self.is_online:
                 dialog = MDDialog(
                     title="Offline",
@@ -4256,9 +5132,21 @@ class PharmaGlobeApp(MDApp):
                 )
                 dialog.open()
                 return
-                
-            # Perform API search in a background thread to prevent UI locking
+            grid.add_widget(MDLabel(
+                text=f"Searching global online registries for '{query}'...",
+                halign="center",
+                theme_text_color="Secondary",
+                size_hint_y=None,
+                height=dp(80)
+            ))
             threading.Thread(target=self._run_global_search_thread, args=(query,), daemon=True).start()
+
+    def _append_remaining_search_results(self, btn, remaining):
+        grid = self.root.ids.search_grid
+        if btn in grid.children:
+            grid.remove_widget(btn)
+        for m in remaining:
+            grid.add_widget(MobileMedicineCard(m))
 
     def _run_fda_search_thread(self, query):
         fda_res = openfda_helper.search_openfda_by_name(query, limit=5)
@@ -4318,31 +5206,48 @@ class PharmaGlobeApp(MDApp):
         self.root.ids["scanner_camera"] = cam
         return cam
 
-    def start_camera(self):
-        """Fires up the camera feed when the user switches to scanner."""
-        from kivy.utils import platform
-        if platform == 'android':
-            from android.permissions import request_permissions, Permission
-            request_permissions([Permission.CAMERA])
-            
+    def _activate_camera_stream(self):
+        """Activates the Kivy camera widget and live background barcode scanner."""
         try:
             cam = self.init_camera_widget()
             cam.play = True
         except Exception as e:
             print(f"[Scanner] Failed to initialize camera: {e}")
             self.show_dialog(
-                "Camera Permission Required", 
-                "PharmaGlobe requires camera access to scan barcodes. Please enable camera permission in your phone settings."
+                "Camera Unavailable", 
+                "Could not open the device camera. You can still type any UPC/EAN barcode manually below or tap 'Try Demo Scan'."
             )
             return
             
         self.scan_paused = False
         self.is_scanning_frame = False
         
-        # Start automatic background frame scanning loop (ticks every 0.3s)
+        # Start automatic background frame scanning loop (ticks every 0.5s in fast mode)
         if not self.auto_scan_event:
-            self.auto_scan_event = Clock.schedule_interval(self.auto_scan_tick, 0.3)
+            self.auto_scan_event = Clock.schedule_interval(self.auto_scan_tick, 0.5)
             print("[Scanner] Automatic live barcode scanning loop started.")
+
+    def start_camera(self):
+        """Requests Android CAMERA permission asynchronously before starting live camera feed."""
+        from kivy.utils import platform
+        if platform == 'android':
+            try:
+                from android.permissions import request_permissions, check_permission, Permission
+                if not check_permission(Permission.CAMERA):
+                    def on_perm_result(permissions, grants):
+                        if grants and all(grants):
+                            Clock.schedule_once(lambda dt: self._activate_camera_stream(), 0)
+                        else:
+                            Clock.schedule_once(lambda dt: self.show_dialog(
+                                "Camera Permission Required",
+                                "Camera access is needed to scan barcodes live. You can still type a barcode manually below."
+                            ), 0)
+                    request_permissions([Permission.CAMERA], on_perm_result)
+                    return
+            except Exception as e:
+                print(f"[Scanner] Android permission check warning: {e}")
+
+        self._activate_camera_stream()
 
     def stop_camera(self):
         """Stops the camera feed and automatic scanning loop."""
@@ -4354,7 +5259,7 @@ class PharmaGlobeApp(MDApp):
             print("[Scanner] Automatic live barcode scanning loop stopped.")
 
     def auto_scan_tick(self, dt):
-        """Tick event that captures the current texture frame and decodes it in the background."""
+        """Tick event that captures the current texture frame and decodes it in fast mode."""
         if not hasattr(self.root, "ids") or "scanner_camera" not in self.root.ids:
             return
             
@@ -4369,7 +5274,6 @@ class PharmaGlobeApp(MDApp):
             return
             
         try:
-            # Capture frame directly from GPU texture memory (instant, no file writing lags)
             size = cam.texture.size
             pixels = cam.texture.pixels
             colorfmt = cam.texture.colorfmt.upper()
@@ -4380,30 +5284,36 @@ class PharmaGlobeApp(MDApp):
                 
             self.is_scanning_frame = True
             threading.Thread(target=self._auto_scan_frame_thread, args=(pil_img,), daemon=True).start()
-        except Exception as e:
+        except Exception:
             pass
 
     def _auto_scan_frame_thread(self, pil_img):
         try:
-            code, code_type = barcode_helper.decode_barcode(pil_img)
+            code, code_type = barcode_helper.decode_barcode(pil_img, fast_mode=True)
             if code:
-                # Successfully resolved a barcode in the live feed!
                 print(f"[AutoScan] Detected barcode: {code} ({code_type})")
                 Clock.schedule_once(lambda dt: self.handle_auto_scan_success(code), 0)
             else:
                 self.is_scanning_frame = False
-        except Exception as e:
+        except Exception:
             self.is_scanning_frame = False
 
     def handle_auto_scan_success(self, code):
-        self.scan_paused = True  # Pause scanning to show details dialog/page
+        self.scan_paused = True
         self.is_scanning_frame = False
         self.resolve_barcode(code)
 
     def capture_and_scan(self):
-        """Manual capture fallback trigger (keeps button active as an option)."""
+        """Manual capture fallback trigger using full multi-angle exhaustive OpenCV decoding."""
+        if not hasattr(self.root, "ids") or "scanner_camera" not in self.root.ids:
+            self.show_dialog(
+                "Camera Not Active",
+                "The camera stream is not active. Enter a barcode manually below or tap 'Try Demo Scan'."
+            )
+            return
         cam = self.root.ids.scanner_camera
         if not cam.play:
+            self.start_camera()
             return
             
         self.scan_paused = True
@@ -4417,7 +5327,7 @@ class PharmaGlobeApp(MDApp):
                     pil_img = PILImage.frombytes('RGBA', size, pixels)
                 else:
                     pil_img = PILImage.frombytes('RGB', size, pixels)
-            except Exception as e:
+            except Exception:
                 pass
                 
         if pil_img:
@@ -4430,7 +5340,7 @@ class PharmaGlobeApp(MDApp):
             )
 
     def _scan_frame_thread(self, pil_img):
-        code, code_type = barcode_helper.decode_barcode(pil_img)
+        code, code_type = barcode_helper.decode_barcode(pil_img, fast_mode=False)
         if code:
             Clock.schedule_once(lambda dt: self.resolve_barcode(code), 0)
         else:
@@ -4442,6 +5352,14 @@ class PharmaGlobeApp(MDApp):
                 "No barcode detected in the frame. Make sure the lighting is bright, the code is close to the lens, and the image is in focus.",
                 on_dismiss=resume
             ), 0)
+
+    def trigger_demo_barcode(self):
+        """Populates a real Japanese OTC medicine barcode (Pabron Gold A) for quick testing."""
+        demo_code = "4987306054233"
+        if hasattr(self.root, "ids") and "manual_barcode_field" in self.root.ids:
+            self.root.ids.manual_barcode_field.text = demo_code
+        self.scan_paused = True
+        self.resolve_barcode(demo_code)
 
     def execute_manual_scan(self):
         barcode = self.root.ids.manual_barcode_field.text.strip()
@@ -4474,28 +5392,29 @@ class PharmaGlobeApp(MDApp):
                 "resolved_via": resolved.get("resolved_via", "Barcode Scan"),
                 "image_url": resolved.get("image_url", "")
             }
-            self.show_medication_details(card_data)
+            self._record_history(card_data, source=f"Barcode ({barcode})")
+            self.show_medication_details(card_data, from_scan=True)
         else:
             def resume():
                 self.scan_paused = False
                 self.is_scanning_frame = False
             self.show_dialog(
                 "Not Found", 
-                f"Barcode `{barcode}` could not be resolved in the registries.",
+                f"Barcode '{barcode}' could not be resolved in the registries.",
                 on_dismiss=resume
             )
 
     # ==================== AI CHAT CONTROLLERS ====================
     def toggle_chat_persona(self):
-        if self.chat_persona == "🩺 AI Health Consultant":
-            self.chat_persona = "💻 Codebase Dev Assistant"
+        if "Health" in self.chat_persona:
+            self.chat_persona = "Codebase Dev Assistant"
         else:
-            self.chat_persona = "🩺 AI Health Consultant"
+            self.chat_persona = "AI Health Consultant"
         self.root.ids.chat_persona_btn.text = self.chat_persona
         self.render_chat_feed()
 
     def clear_chat(self):
-        if self.chat_persona == "🩺 AI Health Consultant":
+        if "Health" in self.chat_persona:
             self.health_chat_history = [{
                 "role": "assistant",
                 "content": "Hello! I am your AI Health Consultant. Describe symptoms, ask about health problems, or ask for regional OTC medicine recommendations."
@@ -4512,7 +5431,7 @@ class PharmaGlobeApp(MDApp):
         feed = self.root.ids.chat_grid
         feed.clear_widgets()
         
-        history = self.health_chat_history if self.chat_persona == "🩺 AI Health Consultant" else self.dev_chat_history
+        history = self.health_chat_history if "Health" in self.chat_persona else self.dev_chat_history
         
         for msg in history:
             feed.add_widget(ChatBubble(msg["role"], msg["content"]))
@@ -4523,6 +5442,19 @@ class PharmaGlobeApp(MDApp):
     def scroll_chat_to_bottom(self):
         self.root.ids.chat_scroll.scroll_y = 0
 
+    def ask_ai_about_med(self, med_item):
+        """Navigates to AI Health Consultant and asks about the currently viewed medicine."""
+        med_name = med_item.get("name", "this medicine")
+        country = med_item.get("country", "")
+        self.chat_persona = "AI Health Consultant"
+        if hasattr(self.root, "ids") and "chat_persona_btn" in self.root.ids:
+            self.root.ids.chat_persona_btn.text = self.chat_persona
+        self.go_back_to_main()
+        self.switch_tab("chat")
+        prompt = f"Tell me the key uses, safe dosage, age limits, and precautions for {med_name}" + (f" ({country})" if country else "") + "."
+        self.root.ids.chat_input_field.text = prompt
+        self.send_chat_message()
+
     def send_chat_message(self):
         user_text = self.root.ids.chat_input_field.text.strip()
         if not user_text:
@@ -4532,7 +5464,7 @@ class PharmaGlobeApp(MDApp):
         self.root.ids.chat_input_field.text = ""
         
         # Add to local history
-        target_history = self.health_chat_history if self.chat_persona == "🩺 AI Health Consultant" else self.dev_chat_history
+        target_history = self.health_chat_history if "Health" in self.chat_persona else self.dev_chat_history
         target_history.append({"role": "user", "content": user_text})
         
         self.render_chat_feed()
@@ -4541,7 +5473,7 @@ class PharmaGlobeApp(MDApp):
         Clock.schedule_once(lambda dt: self._generate_ai_response(user_text), 0.1)
 
     def _generate_ai_response(self, user_msg):
-        target_history = self.health_chat_history if self.chat_persona == "🩺 AI Health Consultant" else self.dev_chat_history
+        target_history = self.health_chat_history if "Health" in self.chat_persona else self.dev_chat_history
         
         # Add a visual "Thinking" bubble
         chat_grid = self.root.ids.chat_grid
@@ -4564,7 +5496,8 @@ class PharmaGlobeApp(MDApp):
                 response = f"Error generating response: {e}"
                 
             def update_ui(dt):
-                chat_grid.remove_widget(thinking_bubble)
+                if thinking_bubble in chat_grid.children:
+                    chat_grid.remove_widget(thinking_bubble)
                 target_history.append({"role": "assistant", "content": response})
                 self.render_chat_feed()
             Clock.schedule_once(update_ui, 0)
@@ -4575,37 +5508,40 @@ class PharmaGlobeApp(MDApp):
     def show_key_dialog(self):
         """Displays dialog box to enter Gemini API key securely."""
         from kivymd.uix.textfield import MDTextField
+        is_dark = (self.theme_cls.theme_style == "Dark")
         
-        box = MDBoxLayout(orientation='vertical', spacing=10, size_hint_y=None, height=100)
+        box = MDBoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, height=dp(90))
         key_input = MDTextField(
-            hint_text="Paste Gemini API Key",
+            hint_text="Paste Gemini API Key (optional)",
             password=True,
             text=self.gemini_key,
-            line_color_focus=(1.0, 0.42, 0.36, 1.0)
+            line_color_focus=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0)
         )
         box.add_widget(key_input)
         
         def save_key(x):
             self.gemini_key = key_input.text.strip()
-            self.show_dialog("Saved", "Gemini API Key configured successfully.")
+            self._save_user_data()
             self.key_dialog.dismiss()
+            msg = "Gemini API Key saved and active!" if self.gemini_key else "API Key cleared. Offline fallback AI mode is active."
+            self.show_dialog("API Configuration", msg)
             
         self.key_dialog = MDDialog(
-            title="🔑 API Configuration",
+            title="Gemini API Configuration",
             type="custom",
             content_cls=box,
             buttons=[
                 MDRaisedButton(
                     text="Cancel",
-                    md_bg_color=(0.9, 0.91, 0.94, 1.0),
-                    text_color=(0.1, 0.1, 0.12, 1.0),
+                    md_bg_color=(0.22, 0.22, 0.26, 1.0) if is_dark else (0.9, 0.91, 0.94, 1.0),
+                    text_color=(0.95, 0.95, 0.98, 1.0) if is_dark else (0.1, 0.1, 0.12, 1.0),
                     on_release=lambda x: self.key_dialog.dismiss()
                 ),
                 MDRaisedButton(
                     text="Save Key",
                     on_release=save_key,
-                    md_bg_color=(1.0, 0.42, 0.36, 1.0),
-                    text_color=(1.0, 1.0, 1.0, 1.0)
+                    md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
+                    text_color=(0.08, 0.08, 0.1, 1.0) if is_dark else (1.0, 1.0, 1.0, 1.0)
                 )
             ]
         )
@@ -4613,6 +5549,7 @@ class PharmaGlobeApp(MDApp):
 
     # ==================== UTILITY POPUPS ====================
     def show_dialog(self, title, text, on_dismiss=None):
+        is_dark = (self.theme_cls.theme_style == "Dark")
         def handle_dismiss(x):
             dialog.dismiss()
             if on_dismiss:
@@ -4620,7 +5557,12 @@ class PharmaGlobeApp(MDApp):
         dialog = MDDialog(
             title=title,
             text=text,
-            buttons=[MDRaisedButton(text="Close", on_release=handle_dismiss)]
+            buttons=[MDRaisedButton(
+                text="Close",
+                md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
+                text_color=(0.08, 0.08, 0.1, 1.0) if is_dark else (1, 1, 1, 1),
+                on_release=handle_dismiss
+            )]
         )
         dialog.open()
 
@@ -4631,19 +5573,24 @@ class PharmaGlobeApp(MDApp):
         self.scan_paused = False
         self.is_scanning_frame = False
 
-    def show_medication_details(self, med):
-        """Constructs a detailed popup displaying the medicine's specifications."""
+    def show_medication_details(self, med, from_scan=False):
+        """Constructs the medication details screen with translation, comparison, and AI integration."""
         self.current_med = med
+        if not from_scan:
+            self._record_history(med, source="Viewed")
+        self._sync_details_bookmark_icon()
         
-        # Load user preferred language selected on login
+        # Load user preferred language selected on login/settings
         preferred_lang = getattr(self, "preferred_language", "English")
         self.current_language = preferred_lang
         self.populate_language_chips()
         
-        # Immediately transition to details screen
+        # Immediately transition to details screen and reset scroll to top
         if self.root.current != "details_screen":
             self.root.transition.direction = "left"
             self.root.current = "details_screen"
+        if hasattr(self.root, "ids") and "details_scroll" in self.root.ids:
+            self.root.ids.details_scroll.scroll_y = 1
             
         # Immediately display local details
         self._show_details_dialog(med)
@@ -4840,7 +5787,7 @@ class PharmaGlobeApp(MDApp):
         img_card = self.root.ids.details_image_card
         if med.get("image_url"):
             self.root.ids.details_image.source = med["image_url"]
-            img_card.height = 220
+            img_card.height = dp(220)
             img_card.opacity = 1
             img_card.disabled = False
         else:
@@ -4870,11 +5817,11 @@ class PharmaGlobeApp(MDApp):
             card = NonBlockingCard(
                 orientation='horizontal',
                 size_hint_y=None,
-                padding=[0, 0, 14, 0], # flush left edge
-                spacing=12,
-                radius=[12, 12, 12, 12],
+                padding=[0, 0, dp(14), 0], # flush left edge
+                spacing=dp(12),
+                radius=[dp(12)] * 4,
                 md_bg_color=(0.13, 0.13, 0.15, 1) if is_dark else (1, 1, 1, 1),
-                line_color=(0.2, 0.2, 0.22, 1) if is_dark else (0.9, 0.91, 0.94, 1),
+                line_color=(0.22, 0.22, 0.26, 1) if is_dark else (0.9, 0.91, 0.94, 1),
                 elevation=1
             )
             card.bind(minimum_height=card.setter('height'))
@@ -4883,18 +5830,18 @@ class PharmaGlobeApp(MDApp):
             if is_dark:
                 color_map = {
                     "primary indications & uses": (0.85, 0.65, 0.13, 1.0), # Gold
-                    "key benefits": (0.76, 0.12, 0.18, 1.0),               # Crimson
+                    "key benefits": (0.92, 0.3, 0.36, 1.0),                # Bright Crimson
                     "dosage & directions": (0.85, 0.65, 0.13, 1.0),        # Gold
-                    "precautions": (0.76, 0.12, 0.18, 1.0),               # Crimson
+                    "precautions": (0.92, 0.3, 0.36, 1.0),                 # Bright Crimson
                     "online registry summary": (0.85, 0.65, 0.13, 1.0)     # Gold
                 }
             else:
                 color_map = {
-                    "primary indications & uses": (1.0, 0.42, 0.36, 1.0), # Coral
-                    "key benefits": (0.1, 0.45, 0.85, 1.0), # Blue
-                    "dosage & directions": (1.0, 0.6, 0.2, 1), # Amber
-                    "precautions": (0.15, 0.65, 0.3, 1), # Green
-                    "online registry summary": (0.1, 0.45, 0.85, 1.0) # Blue
+                    "primary indications & uses": (1.0, 0.42, 0.36, 1.0),
+                    "key benefits": (0.1, 0.45, 0.85, 1.0),
+                    "dosage & directions": (1.0, 0.6, 0.2, 1),
+                    "precautions": (0.15, 0.65, 0.3, 1),
+                    "online registry summary": (0.1, 0.45, 0.85, 1.0)
                 }
             accent_color = color_map.get(title.lower(), (0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0))
             
@@ -4902,23 +5849,22 @@ class PharmaGlobeApp(MDApp):
                 size_hint=(None, 1),
                 width=dp(4),
                 md_bg_color=accent_color,
-                radius=[12, 0, 0, 12]
+                radius=[dp(12), 0, 0, dp(12)]
             )
             
             content_layout = MDBoxLayout(
                 orientation='vertical',
-                padding=[0, 12, 0, 12],
-                spacing=6,
+                padding=[0, dp(12), 0, dp(12)],
+                spacing=dp(6),
                 size_hint_y=None
             )
             content_layout.bind(minimum_height=content_layout.setter('height'))
             
-            # Create horizontal layout for header with vector icon (no boxes)
             header_layout = MDBoxLayout(
                 orientation='horizontal',
-                spacing=8,
+                spacing=dp(8),
                 size_hint_y=None,
-                height=24
+                height=dp(24)
             )
             
             from kivymd.uix.label import MDIcon
@@ -4928,7 +5874,7 @@ class PharmaGlobeApp(MDApp):
                 text_color=accent_color,
                 font_size="20sp",
                 size_hint=(None, None),
-                size=(24, 24)
+                size=(dp(24), dp(24))
             )
             
             header_lbl = MDLabel(
@@ -4938,7 +5884,7 @@ class PharmaGlobeApp(MDApp):
                 text_color=accent_color,
                 bold=True,
                 size_hint_y=None,
-                height=24,
+                height=dp(24),
                 valign="middle"
             )
             
@@ -4969,22 +5915,21 @@ class PharmaGlobeApp(MDApp):
         add_clean_section("Dosage & Directions", "text-box-check", med.get("dosage"))
         add_clean_section("Precautions", "alert-box", med.get("precautions"))
         
-        # Format warnings separately with a warning red outline and light-red background (vector icon, no emoji boxes)
+        # Format warnings separately with a warning red outline and dark-red background
         warnings = med.get("warnings")
         if warnings:
             if isinstance(warnings, list):
-                # Clean prefix text instead of emoji
-                warnings = "\n".join([f"* {w}" for w in warnings if w.strip()])
+                warnings = "\n".join([f"• {w}" for w in warnings if w.strip()])
             warnings = str(warnings).strip()
             if warnings.lower() not in ["", "none listed.", "not specified"]:
                 warn_card = NonBlockingCard(
                     orientation='horizontal',
                     size_hint_y=None,
-                    padding=[0, 0, 14, 0],
-                    spacing=12,
-                    radius=[12, 12, 12, 12],
+                    padding=[0, 0, dp(14), 0],
+                    spacing=dp(12),
+                    radius=[dp(12)] * 4,
                     md_bg_color=(0.22, 0.1, 0.1, 1.0) if is_dark else (1.0, 0.94, 0.94, 1.0),
-                    line_color=(0.5, 0.2, 0.2, 1) if is_dark else (0.95, 0.8, 0.8, 1),
+                    line_color=(0.55, 0.2, 0.22, 1) if is_dark else (0.95, 0.8, 0.8, 1),
                     elevation=1
                 )
                 warn_card.bind(minimum_height=warn_card.setter('height'))
@@ -4992,44 +5937,43 @@ class PharmaGlobeApp(MDApp):
                 accent_bar = MDBoxLayout(
                     size_hint=(None, 1),
                     width=dp(4),
-                    md_bg_color=(0.9, 0.25, 0.25, 1), # warnings red
-                    radius=[12, 0, 0, 12]
+                    md_bg_color=(0.9, 0.25, 0.25, 1),
+                    radius=[dp(12), 0, 0, dp(12)]
                 )
                 
                 content_layout = MDBoxLayout(
                     orientation='vertical',
-                    padding=[0, 12, 0, 12],
-                    spacing=6,
+                    padding=[0, dp(12), 0, dp(12)],
+                    spacing=dp(6),
                     size_hint_y=None
                 )
                 content_layout.bind(minimum_height=content_layout.setter('height'))
                 
-                # Header layout with vector octagon alert icon
                 header_layout = MDBoxLayout(
                     orientation='horizontal',
-                    spacing=8,
+                    spacing=dp(8),
                     size_hint_y=None,
-                    height=24
+                    height=dp(24)
                 )
                 
                 from kivymd.uix.label import MDIcon
                 icon_widget = MDIcon(
                     icon="alert-octagon",
                     theme_text_color="Custom",
-                    text_color=(0.9, 0.25, 0.25, 1),
+                    text_color=(0.95, 0.35, 0.35, 1),
                     font_size="20sp",
                     size_hint=(None, None),
-                    size=(24, 24)
+                    size=(dp(24), dp(24))
                 )
                 
                 header_lbl = MDLabel(
                     text="WARNINGS & PRECAUTIONS",
                     font_style="Subtitle2",
                     theme_text_color="Custom",
-                    text_color=(0.9, 0.25, 0.25, 1),
+                    text_color=(0.95, 0.35, 0.35, 1),
                     bold=True,
                     size_hint_y=None,
-                    height=24,
+                    height=dp(24),
                     valign="middle"
                 )
                 header_layout.add_widget(icon_widget)
@@ -5040,7 +5984,7 @@ class PharmaGlobeApp(MDApp):
                     text=warnings,
                     font_style="Body2",
                     theme_text_color="Custom",
-                    text_color=(0.98, 0.85, 0.85, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                    text_color=(0.98, 0.86, 0.86, 1) if is_dark else (0.1, 0.1, 0.12, 1),
                     markup=True,
                     size_hint_y=None
                 )
@@ -5053,83 +5997,88 @@ class PharmaGlobeApp(MDApp):
                 
                 container.add_widget(warn_card)
                 
-        # Wikipedia summary panel (using KivyMD vector icon name)
+        # Wikipedia summary panel
         add_clean_section("Online Registry Summary", "web", med.get("online_description"))
 
-        # Price and shop action panel (clean vector styling, no raw emojis)
+        # Price, shop action, and Ask AI Consultant panel
         price = med.get("price")
         shop_link = med.get("shop_link")
-        if price or shop_link:
-            price_card = NonBlockingCard(
-                orientation='vertical',
+        price_card = NonBlockingCard(
+            orientation='vertical',
+            size_hint_y=None,
+            padding=dp(14),
+            spacing=dp(10),
+            radius=[dp(12)] * 4,
+            md_bg_color=(0.14, 0.14, 0.18, 1.0) if is_dark else (0.93, 0.96, 1.0, 0.5),
+            line_color=(0.85, 0.65, 0.13, 0.4) if is_dark else (0.8, 0.9, 1.0, 1.0),
+            elevation=1
+        )
+        price_card.bind(minimum_height=price_card.setter('height'))
+        
+        if price:
+            price_lbl = MDLabel(
+                text=f"[b]Suggested Price:[/b]  {price}",
+                font_style="Subtitle2",
+                theme_text_color="Custom",
+                text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                markup=True,
                 size_hint_y=None,
-                padding=14,
-                spacing=10,
-                radius=[12, 12, 12, 12],
-                md_bg_color=(0.1, 0.18, 0.25, 0.5) if is_dark else (0.93, 0.96, 1.0, 0.5), # blue tint
-                line_color=(0.15, 0.3, 0.45, 1.0) if is_dark else (0.8, 0.9, 1.0, 1.0), # light blue border
-                elevation=1
+                height=dp(24)
             )
-            price_card.bind(minimum_height=price_card.setter('height'))
+            price_card.add_widget(price_lbl)
             
-            if price:
-                price_lbl = MDLabel(
-                    text=f"[b]Suggested Price:[/b]  {price}",
-                    font_style="Subtitle2",
-                    theme_text_color="Custom",
-                    text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
-                    markup=True,
-                    size_hint_y=None,
-                    height=24
-                )
-                price_card.add_widget(price_lbl)
-                
-            if shop_link:
-                btn = MDRaisedButton(
-                    text="Find / Buy Online",
-                    md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
-                    text_color=(1, 1, 1, 1),
-                    size_hint_x=1,
-                    on_release=lambda x: webbrowser.open(shop_link)
-                )
-                price_card.add_widget(btn)
-                
-            container.add_widget(price_card)
+        if shop_link:
+            btn = MDRaisedButton(
+                text="Find / Buy Online",
+                md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
+                text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
+                bold=True,
+                size_hint_x=1,
+                on_release=lambda x: webbrowser.open(shop_link)
+            )
+            price_card.add_widget(btn)
+
+        ai_btn = MDRaisedButton(
+            text="Ask AI Pharmacist About This Medicine",
+            md_bg_color=(0.76, 0.12, 0.18, 1.0),
+            text_color=(1, 1, 1, 1),
+            bold=True,
+            size_hint_x=1,
+            on_release=lambda x, m=med: self.ask_ai_about_med(m)
+        )
+        price_card.add_widget(ai_btn)
+        container.add_widget(price_card)
 
         # 3.5. Compare with Home Country Alternatives
-        # Always build comparison tool to allow on-the-fly comparisons
-        med_country = med.get("country", "")
         home_c = getattr(self, "home_country", "USA")
         
-        # Create a comparison card container
         comp_card = NonBlockingCard(
             orientation='vertical',
             size_hint_y=None,
-            padding=14,
-            spacing=12,
-            radius=[12, 12, 12, 12],
+            padding=dp(14),
+            spacing=dp(12),
+            radius=[dp(12)] * 4,
             md_bg_color=(0.13, 0.13, 0.15, 1) if is_dark else (1, 1, 1, 1),
-            line_color=(0.2, 0.2, 0.22, 1) if is_dark else (0.9, 0.91, 0.94, 1),
+            line_color=(0.22, 0.22, 0.26, 1) if is_dark else (0.9, 0.91, 0.94, 1),
             elevation=1
         )
         comp_card.bind(minimum_height=comp_card.setter('height'))
         
-        # Header layout with vector compare scale icon & selection dropdown button
         header = MDBoxLayout(
             orientation='horizontal',
-            spacing=8,
+            spacing=dp(8),
             size_hint_y=None,
-            height=32
+            height=dp(32)
         )
         
         from kivymd.uix.label import MDIcon
         comp_icon = MDIcon(
             icon="scale-balance",
             theme_text_color="Custom",
-            text_color=(0.76, 0.12, 0.18, 1.0) if is_dark else (0.1, 0.45, 0.85, 1.0),
+            text_color=(0.92, 0.3, 0.36, 1.0) if is_dark else (0.1, 0.45, 0.85, 1.0),
             font_size="20sp",
             size_hint=(None, None),
-            size=(24, 24),
+            size=(dp(24), dp(24)),
             pos_hint={"center_y": 0.5}
         )
         
@@ -5137,10 +6086,10 @@ class PharmaGlobeApp(MDApp):
             text="COMPARE EQUIVALENTS",
             font_style="Subtitle2",
             theme_text_color="Custom",
-            text_color=(0.76, 0.12, 0.18, 1.0) if is_dark else (0.1, 0.45, 0.85, 1.0),
+            text_color=(0.92, 0.3, 0.36, 1.0) if is_dark else (0.1, 0.45, 0.85, 1.0),
             bold=True,
             size_hint_y=None,
-            height=32,
+            height=dp(32),
             valign="middle"
         )
         
@@ -5148,12 +6097,11 @@ class PharmaGlobeApp(MDApp):
         header.add_widget(comp_title)
         comp_card.add_widget(header)
         
-        # Selector layout: "Compare with:" + [Dropdown Button]
         selector_layout = MDBoxLayout(
             orientation='horizontal',
-            spacing=10,
+            spacing=dp(10),
             size_hint_y=None,
-            height=36,
+            height=dp(38),
             pos_hint={"center_x": 0.5}
         )
         
@@ -5161,15 +6109,16 @@ class PharmaGlobeApp(MDApp):
             text="Compare with country:",
             font_style="Caption",
             theme_text_color="Custom",
-            text_color=(0.65, 0.65, 0.7, 1) if is_dark else (0.4, 0.4, 0.45, 1),
+            text_color=(0.7, 0.72, 0.78, 1) if is_dark else (0.4, 0.4, 0.45, 1),
             size_hint_x=0.55,
             valign="middle"
         )
         
         dropdown_btn = MDRaisedButton(
-            text=f"{home_c} ▾",
-            text_color=(1, 1, 1, 1),
+            text=f"{home_c}  >",
+            text_color=(0.08, 0.08, 0.1, 1) if is_dark else (1, 1, 1, 1),
             md_bg_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
+            bold=True,
             size_hint_x=0.45,
             pos_hint={"center_y": 0.5}
         )
@@ -5179,9 +6128,8 @@ class PharmaGlobeApp(MDApp):
         selector_layout.add_widget(dropdown_btn)
         comp_card.add_widget(selector_layout)
         
-        # Map/normalize category to standard ones
         category = med.get("category", "Pain Reliever")
-        standard_categories = ["Pain Reliever", "Cold & Flu", "Digestive Health", "Allergy"]
+        standard_categories = ["Pain Reliever", "Cold & Flu", "Digestive Health", "Allergy", "First Aid", "Supplements"]
         matched_cat = None
         for cat in standard_categories:
             if cat.lower() in category.lower():
@@ -5192,7 +6140,7 @@ class PharmaGlobeApp(MDApp):
             desc_text = (str(med.get("uses", "")) + " " + str(med.get("name", "")) + " " + str(med.get("generic_name", ""))).lower()
             if "pain" in desc_text or "fever" in desc_text or "headache" in desc_text or "analgesic" in desc_text or "ロキソニン" in desc_text:
                 matched_cat = "Pain Reliever"
-            elif "cold" in desc_text or "flu" in desc_text or "cough" in desc_text or "congest" in desc_text or "fever" in desc_text:
+            elif "cold" in desc_text or "flu" in desc_text or "cough" in desc_text or "congest" in desc_text:
                 matched_cat = "Cold & Flu"
             elif "stomach" in desc_text or "acid" in desc_text or "digest" in desc_text or "laxative" in desc_text or "diarrhea" in desc_text or "nausea" in desc_text:
                 matched_cat = "Digestive Health"
@@ -5204,8 +6152,6 @@ class PharmaGlobeApp(MDApp):
             
         import med_database
         equivalents = med_database.get_medicines_by_filters(country=home_c, category=matched_cat)
-        
-        # Filter out current medicine
         equivalents = [eq for eq in equivalents if eq.get("name") != med.get("name")]
         
         if equivalents:
@@ -5213,10 +6159,10 @@ class PharmaGlobeApp(MDApp):
                 text=f"Equivalents in [b]{home_c}[/b] for [i]{matched_cat}[/i]:",
                 font_style="Caption",
                 theme_text_color="Custom",
-                text_color=(0.65, 0.65, 0.7, 1) if is_dark else (0.4, 0.4, 0.45, 1),
+                text_color=(0.7, 0.72, 0.78, 1) if is_dark else (0.4, 0.4, 0.45, 1),
                 markup=True,
                 size_hint_y=None,
-                height=18
+                height=dp(20)
             )
             comp_card.add_widget(intro_lbl)
             
@@ -5224,63 +6170,61 @@ class PharmaGlobeApp(MDApp):
                 eq_item = NonBlockingCard(
                     orientation='horizontal',
                     size_hint_y=None,
-                    height=dp(50),
-                    padding=[10, 6, 10, 6],
-                    spacing=10,
-                    radius=[8, 8, 8, 8],
-                    md_bg_color=(0.18, 0.18, 0.2, 1.0) if is_dark else (0.96, 0.97, 0.98, 1.0),
-                    line_color=(0.25, 0.25, 0.28, 1) if is_dark else (0.9, 0.91, 0.94, 1),
+                    height=dp(56),
+                    padding=[dp(10), dp(6), dp(10), dp(6)],
+                    spacing=dp(10),
+                    radius=[dp(8)] * 4,
+                    md_bg_color=(0.18, 0.18, 0.22, 1.0) if is_dark else (0.96, 0.97, 0.98, 1.0),
+                    line_color=(0.28, 0.28, 0.32, 1) if is_dark else (0.9, 0.91, 0.94, 1),
                     ripple_behavior=True,
                     on_release=lambda x, m=eq: self.show_medication_details(m)
                 )
                 
                 eq_info = MDBoxLayout(
                     orientation='vertical',
-                    size_hint_x=0.75,
-                    spacing=2
+                    size_hint_x=0.82,
+                    spacing=dp(2)
                 )
                 eq_name = MDLabel(
                     text=eq.get("name"),
                     font_style="Subtitle2",
                     bold=True,
                     theme_text_color="Custom",
-                    text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1)
+                    text_color=(0.95, 0.95, 0.98, 1) if is_dark else (0.1, 0.1, 0.12, 1),
+                    shorten=True
                 )
                 eq_generic = MDLabel(
                     text=eq.get("generic_name"),
                     font_style="Caption",
                     theme_text_color="Custom",
-                    text_color=(0.65, 0.65, 0.7, 1) if is_dark else (0.4, 0.4, 0.45, 1)
+                    text_color=(0.68, 0.7, 0.75, 1) if is_dark else (0.4, 0.4, 0.45, 1),
+                    shorten=True
                 )
                 eq_info.add_widget(eq_name)
                 eq_info.add_widget(eq_generic)
                 
-                chevron_box = MDBoxLayout(
-                    size_hint_x=0.25,
-                    pos_hint={"center_y": 0.5}
-                )
-                from kivymd.uix.label import MDIcon
                 chevron = MDIcon(
                     icon="chevron-right",
                     theme_text_color="Custom",
                     text_color=(0.85, 0.65, 0.13, 1.0) if is_dark else (1.0, 0.42, 0.36, 1.0),
                     font_size="24sp",
+                    size_hint_x=None,
+                    width=dp(26),
                     pos_hint={"center_y": 0.5}
                 )
-                chevron_box.add_widget(chevron)
                 
                 eq_item.add_widget(eq_info)
-                eq_item.add_widget(chevron_box)
+                eq_item.add_widget(chevron)
                 comp_card.add_widget(eq_item)
         else:
             no_eq_lbl = MDLabel(
                 text=f"No equivalent medicines found in [b]{home_c}[/b] for category [i]{matched_cat}[/i].",
                 font_style="Caption",
                 theme_text_color="Custom",
-                text_color=(0.65, 0.65, 0.7, 1) if is_dark else (0.4, 0.4, 0.45, 1),
+                text_color=(0.68, 0.7, 0.75, 1) if is_dark else (0.4, 0.4, 0.45, 1),
                 markup=True,
                 size_hint_y=None,
-                height=36
+                height=dp(36)
             )
             no_eq_lbl.bind(width=lambda inst, val: setattr(inst, 'text_size', (val, None)))
             no_eq_lbl.bind(texture_size=lambda inst, size: setattr(inst, 'height', size[1]))

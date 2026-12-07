@@ -79,11 +79,11 @@ def get_local_fallback_response(persona, message, preferred_language=None, curre
     msg = message.lower()
     
     disclaimer = (
-        "\n\n*⚠️ Disclaimer: I am an AI Assistant operating in offline fallback mode. "
-        "This advice is for informational purposes only. Please consult a qualified doctor before taking any medicine.*"
+        "\n\nDisclaimer: I am an AI Assistant operating in offline fallback mode. "
+        "This advice is for informational purposes only. Please consult a qualified doctor before taking any medicine."
     )
     
-    if persona == "🩺 AI Health Consultant":
+    if "Health" in persona:
         # Check symptoms & locations
         symptom = None
         matched_meds = []
@@ -148,8 +148,8 @@ def get_local_fallback_response(persona, message, preferred_language=None, curre
             loc_msg = f" for **{country}**" if country else ""
             res_val = (
                 f"Hello! I am operating in local fallback mode. I can assist with queries about pain, fever, cold, stomach upset, or allergy symptoms{loc_msg}.\n\n"
-                f"To get more detailed symptom discussions and personalized suggestions, **please configure your Gemini API Key in the app settings sidebar**!\n"
-                f"In the meantime, you can browse all regional OTC listings directly in the **🗺️ Directory** screen."
+                f"To get more detailed symptom discussions and personalized suggestions, please configure your Gemini API Key in System Settings!\n"
+                f"In the meantime, you can browse all regional OTC listings directly in the Home or Search screen."
                 f"{disclaimer}"
             )
             
@@ -158,8 +158,8 @@ def get_local_fallback_response(persona, message, preferred_language=None, curre
             res_val = (
                 "### Mobile Frontend Architecture (Kivy & KivyMD)\n"
                 "PharmaGlobe Mobile uses Kivy/KivyMD in `main.py`:\n"
-                "1. **App Structure**: Inherits from `MDApp`. Sets up colors using `self.theme_cls.primary_palette = 'Teal'` and `theme_style = 'Dark'`.\n"
-                "2. **ScreenManager**: Coordinates navigation between `DirectoryScreen`, `SearchScreen`, `ScannerScreen`, and `ChatScreen`.\n"
+                "1. **App Structure**: Inherits from `MDApp` with a custom Black Clover Dark theme (Amber/Gold primary, Crimson Red accent).\n"
+                "2. **ResponsiveScrollView**: Custom touch-intercepting scroll view for zero-lag native drag gestures and instant taps.\n"
                 "3. **Material Widgets**: Displays medicine listings using responsive `MDCard` elements with custom action buttons.\n"
                 "4. **Layout Builder**: Uses standard layout containers (BoxLayout, AnchorLayout, ScrollView) to structure native screen widgets."
             )
@@ -224,7 +224,7 @@ def generate_chat_response(persona, chat_history, user_message, api_key=None, pr
         # Fallback to offline local model
         return get_local_fallback_response(persona, user_message, preferred_language, current_country, api_key)
         
-    system_instruction = HEALTH_SYSTEM_PROMPT if persona == "🩺 AI Health Consultant" else DEV_SYSTEM_PROMPT
+    system_instruction = HEALTH_SYSTEM_PROMPT if "Health" in persona else DEV_SYSTEM_PROMPT
     
     # Inject user settings/context into system prompt
     context_injection = ""
@@ -250,7 +250,7 @@ def generate_chat_response(persona, chat_history, user_message, api_key=None, pr
     system_instruction += context_injection
 
     # Scan for medicine details to inject as verified context
-    if persona == "🩺 AI Health Consultant":
+    if "Health" in persona:
         matched_meds_context = []
         text_to_scan = (user_message + " " + " ".join([m["content"] for m in chat_history[-2:]])).lower()
         for med in med_database.MEDICINE_DATABASE:

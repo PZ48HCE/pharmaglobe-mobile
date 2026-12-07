@@ -4,13 +4,12 @@ from PIL import Image
 import openfda_helper
 import med_database
 
-def decode_barcode(pil_image):
+def decode_barcode(pil_image, fast_mode=False):
     """
     Decodes barcode or QR code from a PIL image using OpenCV.
-    Supports flipped and rotated orientations (0, 90, 180, 270 degrees + mirrored) 
-    to handle sideways or mirrored camera feeds on mobile/Macbook webcams.
-    Also falls back to image sharpening and tilt correction rotation sweep (±10°, ±15°)
-    for hand-held camera frames.
+    In fast_mode (live auto-scan), tests primary orientations quickly to keep mobile FPS smooth.
+    In full mode (manual capture), tests all 8 orientations, 2x upscaling, image sharpening,
+    and tilt correction rotation sweeps (±10°, ±15°) for hand-held camera frames.
     Returns: (decoded_value, code_type) or (None, None)
     """
     try:
@@ -19,7 +18,56 @@ def decode_barcode(pil_image):
         # Convert PIL Image to BGR numpy array for OpenCV
         img_rgb = np.array(pil_image.convert("RGB"))
         img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
-        
+
+        def _try_barcode_detect(processed_img, desc, strat_name):
+            if not hasattr(cv2, 'barcode'):
+                return None, None
+            try:
+                detector = cv2.barcode.BarcodeDetector()
+                res = detector.detectAndDecode(processed_img)
+                if len(res) == 4:
+                    retval, decoded_info, decoded_type, points = res
+                elif len(res) == 3:
+                    decoded_info, points, decoded_type = res
+                    retval = bool(decoded_info)
+                else:
+                    retval = False
+
+                if retval:
+                    if isinstance(decoded_info, (list, tuple)):
+                        for info, code_type in zip(decoded_info, decoded_type or ["UNKNOWN"] * len(decoded_info)):
+                            if info and info.strip():
+                                print(f"[Scanner] Decoded {info.strip()} ({code_type}) from {desc} using {strat_name}.")
+                                return info.strip(), code_type
+                    elif isinstance(decoded_info, str) and decoded_info.strip():
+                        code_type = decoded_type if isinstance(decoded_type, str) else "BARCODE"
+                        print(f"[Scanner] Decoded {decoded_info.strip()} ({code_type}) from {desc} using {strat_name}.")
+                        return decoded_info.strip(), code_type
+            except Exception:
+                pass
+            return None, None
+
+        if fast_mode:
+            # Fast live-scan path: check original + 90-degree rotation + QR without heavy upscales
+            fast_orientations = [
+                ("Original", img_bgr),
+                ("Rotated 90 Clockwise", cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)),
+            ]
+            for desc, img in fast_orientations:
+                bordered = cv2.copyMakeBorder(img, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=[255, 255, 255])
+                code, code_type = _try_barcode_detect(bordered, desc, "Fast 1x")
+                if code:
+                    return code, code_type
+            try:
+                qr_detector = cv2.QRCodeDetector()
+                retval, points, straight_qrcode = qr_detector.detectAndDecode(img_bgr)
+                if retval and retval.strip():
+                    print(f"[Scanner] Decoded QR code: {retval.strip()} in fast mode.")
+                    return retval.strip(), "QRCODE"
+            except Exception:
+                pass
+            return None, None
+
         # Define candidate orientations for rotated, mirrored, or sideways cameras
         orientations = [
             ("Original", img_bgr),
@@ -43,33 +91,9 @@ def decode_barcode(pil_image):
             
             for strat_name, preprocess_fn in strategies:
                 processed_img = preprocess_fn(img)
-                
-                # Try OpenCV Barcode Detector
-                if hasattr(cv2, 'barcode'):
-                    try:
-                        detector = cv2.barcode.BarcodeDetector()
-                        res = detector.detectAndDecode(processed_img)
-                        # Handle both 3-tuple and 4-tuple OpenCV versions
-                        if len(res) == 4:
-                            retval, decoded_info, decoded_type, points = res
-                        elif len(res) == 3:
-                            decoded_info, points, decoded_type = res
-                            retval = bool(decoded_info)
-                        else:
-                            retval = False
-                            
-                        if retval:
-                            if isinstance(decoded_info, (list, tuple)):
-                                for info, code_type in zip(decoded_info, decoded_type or ["UNKNOWN"] * len(decoded_info)):
-                                    if info and info.strip():
-                                        print(f"[Scanner] Decoded {info.strip()} ({code_type}) from {desc} using {strat_name}.")
-                                        return info.strip(), code_type
-                            elif isinstance(decoded_info, str) and decoded_info.strip():
-                                code_type = decoded_type if isinstance(decoded_type, str) else "BARCODE"
-                                print(f"[Scanner] Decoded {decoded_info.strip()} ({code_type}) from {desc} using {strat_name}.")
-                                return decoded_info.strip(), code_type
-                    except Exception as e:
-                        pass
+                code, code_type = _try_barcode_detect(processed_img, desc, strat_name)
+                if code:
+                    return code, code_type
                         
             # Try standard QR Code Detector as a fallback on the original orientation
             try:
@@ -78,7 +102,7 @@ def decode_barcode(pil_image):
                 if retval and retval.strip():
                     print(f"[Scanner] Decoded QR code: {retval.strip()} from {desc} frame.")
                     return retval.strip(), "QRCODE"
-            except Exception as e:
+            except Exception:
                 pass
 
         # Fallback: Apply image sharpening and try minor rotation adjustments (tilted hand-held corrections)
@@ -107,30 +131,9 @@ def decode_barcode(pil_image):
                     
                     for strat_name, preprocess_fn in strategies:
                         processed_img = preprocess_fn(img)
-                        if hasattr(cv2, 'barcode'):
-                            try:
-                                detector = cv2.barcode.BarcodeDetector()
-                                res = detector.detectAndDecode(processed_img)
-                                if len(res) == 4:
-                                    retval, decoded_info, decoded_type, points = res
-                                elif len(res) == 3:
-                                    decoded_info, points, decoded_type = res
-                                    retval = bool(decoded_info)
-                                else:
-                                    retval = False
-                                    
-                                if retval:
-                                    if isinstance(decoded_info, (list, tuple)):
-                                        for info, code_type in zip(decoded_info, decoded_type or ["UNKNOWN"] * len(decoded_info)):
-                                            if info and info.strip():
-                                                print(f"[Scanner] Decoded {info.strip()} ({code_type}) from {desc} using {strat_name}.")
-                                                return info.strip(), code_type
-                                    elif isinstance(decoded_info, str) and decoded_info.strip():
-                                        code_type = decoded_type if isinstance(decoded_type, str) else "BARCODE"
-                                        print(f"[Scanner] Decoded {decoded_info.strip()} ({code_type}) from {desc} using {strat_name}.")
-                                        return decoded_info.strip(), code_type
-                            except Exception as e:
-                                pass
+                        code, code_type = _try_barcode_detect(processed_img, desc, strat_name)
+                        if code:
+                            return code, code_type
         except Exception as e:
             print(f"Error in tilted fallback decoding: {e}")
 

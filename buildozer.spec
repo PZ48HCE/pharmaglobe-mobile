@@ -15,6 +15,12 @@ source.dir = .
 # (list) Source files to include (let empty to include all the files)
 source.include_exts = py,png,jpg,kv,atlas,json,otf
 
+# (list) Directory exclusions to keep APK lean and exclude iOS/CI/docs directories
+source.exclude_dirs = tests, bin, .venv, venv, .git, .github, pharmaglobe-ios, python-for-android, build, dist, docs, __pycache__, .cache
+
+# (list) List of exclusions using pattern matching
+source.exclude_patterns = *screenshot*.png, *.log, *.pyc, .pharmaglobe_state.json
+
 # (str) Application versioning
 version = 1.0.0
 
