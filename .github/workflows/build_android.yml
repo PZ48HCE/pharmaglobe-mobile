@@ -62,18 +62,38 @@ jobs:
       - name: Upgrade Host Pip and Dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel virtualenv cython buildozer
+          python3 << 'EOF'
+          import inspect
+          import buildozer.targets.android as android_target
+          path = inspect.getfile(android_target)
+          with open(path, 'r', encoding='utf-8') as f:
+              src = f.read()
+          old = "build_tools_versions.append(parse(version))"
+          new = "v = parse(version)\n            if not v.is_prerelease:\n                build_tools_versions.append(v)"
+          if old in src:
+              src = src.replace(old, new)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(src)
+              print(f"Patched Buildozer prerelease build-tools filter in {path}")
+          else:
+              print(f"Warning: pattern not found in {path}")
+          EOF
 
       - name: Cache Buildozer Global Directory (SDK/NDK)
         uses: actions/cache@v4
         with:
           path: ~/.buildozer
           key: ${{ runner.os }}-buildozer-global-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            ${{ runner.os }}-buildozer-global-
 
       - name: Cache Local Buildozer Directory (Compiled Recipes)
         uses: actions/cache@v4
         with:
           path: .buildozer
           key: ${{ runner.os }}-buildozer-local-v3-${{ hashFiles('buildozer.spec') }}
+          restore-keys: |
+            ${{ runner.os }}-buildozer-local-v3-
 
       - name: Clone and Patch python-for-android
         run: |
